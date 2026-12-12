@@ -12,8 +12,8 @@ github.com/iskorotkov/avro/v2 v2.34.1-0.20260819135809-362766d4e604 h1:nZhqlu5Dl
 github.com/iskorotkov/avro/v2 v2.34.1-0.20260819135809-362766d4e604/go.mod h1:GSI+x3E2V6wBy3bDAt5X0HyhWkBAvaN9gS3hVZkTlc0=
 github.com/json-iterator/go v1.1.12 h1:PV8peI4a0ysnczrg+LtxykD8LfKY9ML6u2jnxaEnrnM=
 github.com/json-iterator/go v1.1.12/go.mod h1:e30LSqwooZae/UwlEbR2852Gd8hjQvJoHmT4TnhNGBo=
-github.com/klauspost/compress v1.19.2 h1:hMRETovs/pu/dVWN7zIT1PGG8t509MwT6bO7XSi26R8=
-github.com/klauspost/compress v1.19.2/go.mod h1:cwPg85FWrGar70rWktvGQj8/hthj3wpl0PGDogxkrSQ=
+github.com/klauspost/compress v1.20.2 h1:v5tiZvm1KGLyg5d5oXdXe3lsSPrbEUiKoXGia//I7Qo=
+github.com/klauspost/compress v1.20.2/go.mod h1:LUdAzn7YLVvxLpc7y3V1m40wESHTgc1422pwwBSKYuI=
 github.com/linkedin/goavro/v2 v2.15.1-0.20260121182511-c69e26ce4676 h1:4RaFEPDwfUOuzVm1Z7I2CxSIF0T4ryBmE8Iy8wzvEWg=
 github.com/linkedin/goavro/v2 v2.15.1-0.20260121182511-c69e26ce4676/go.mod h1:KXx+erlq+RPlGSPmLF7xGo6SAbh8sCQ53x064+ioxhk=
 github.com/modern-go/concurrent v0.0.0-20180228061459-e0a39a4cb421/go.mod h1:6dJC0mAP4ikYIbvyc7fijjWJddQyLn8Ig3JB5CqoB9Q=

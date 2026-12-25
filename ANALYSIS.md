@@ -22,14 +22,12 @@ reference implementation" is not available as a tie-breaker.
 | `twmb/avro` | 33 | 2026-09-06 | Active. By the `franz-go` author. Single dependency: `klauspost/compress`. Last tag `v1.9.0`, 2026-09-06. Requires Go 1.26. |
 | `iskorotkov/avro/v2` | 19 | 2026-09-09 | Fork of `hamba/avro`, carries the GO-2026-5048 fix. Last tag `v2.34.0`, 2026-08-18. |
 
-Two things about `twmb/avro` that the table cannot show. Its tagging had
-stalled — nothing between `v1.7.2` on 2026-04-30 and `v1.8.0` on 2026-08-14,
-while main pulled 19-35% ahead of the tag at dynamic decode and 58% at parse
-([RESULTS.md](RESULTS.md)) — and `v1.9.0` followed on 2026-09-06, so that
-signal has since cleared. Main still runs ahead of the tag, though: 30 commits
-landed on the day `v1.9.0` was cut. `redpanda-data/connect` pins that tag. And it is one maintainer at 33 stars — against `hamba`'s 509 at the
-point it was archived, which is a reminder that stars did not keep that one
-alive either.
+Two things about `twmb/avro` that the table cannot show. Main runs ahead of its
+tags: 30 commits landed on the day `v1.9.0` was cut, and before `v1.8.0` the gap
+was worth up to 35% at dynamic decode ([RESULTS.md](RESULTS.md)).
+`redpanda-data/connect` pins the `v1.9.0` tag. And it is one maintainer at 33
+stars — against `hamba`'s 509 at the point it was archived, which is a reminder
+that stars did not keep that one alive either.
 
 Between 2026-08-11 and 2026-09-06 twmb also added `SkipUnknown` (decode into a
 struct that omits fields), `AliasInput` (zero-copy strings and bytes), and
@@ -158,15 +156,8 @@ v2.15.0.
 
 ## The finding that constrains any migration
 
-Codecs do not agree on what a decoded union *is*. Same schema, same bytes
-(`TestDynamicShapes`, `union` case):
-
-| Field | goavro | hamba / iskorotkov / twmb |
-| --- | --- | --- |
-| `user_id` (`["null","string"]`) | `map[string]any{"string": "u-99213"}` | `"u-99213"` |
-| `score` (`["null","double"]`) | `map[string]any{"double": 0.8125}` | `0.8125` |
-| `payload` (`["null","bytes"]`) | `map[string]any{"bytes": …}` | `[]byte` |
-
+Codecs do not agree on what a decoded union *is*; the full table of decoded Go
+types is in [CAPABILITIES.md](CAPABILITIES.md). Given the same bytes,
 goavro wraps every non-null union branch in a single-key map naming the branch.
 The others return the bare value.
 
@@ -174,9 +165,6 @@ Bento's Bloblang mappings over Confluent Avro are written against the wrapped
 shape. Swapping the codec under them changes the message users see, so any
 migration is a breaking change to user pipelines, not an internal refactor —
 independent of whatever the benchmark says.
-
-A smaller divergence in the same direction: Avro `int` comes back as Go `int`
-from hamba and iskorotkov, and as `int32` from twmb and goavro.
 
 ## Where that leaves the options
 

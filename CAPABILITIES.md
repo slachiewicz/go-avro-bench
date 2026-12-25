@@ -1,8 +1,9 @@
 # Capabilities
 
 What each codec can and cannot do. For Bento this decides more than any timing
-in [RESULTS.md](RESULTS.md): two of the three replacement candidates cannot
-implement its existing paths at all.
+in [RESULTS.md](RESULTS.md). goavro is the incumbent and covers its existing
+paths by definition. Of the three replacement candidates, only twmb implements
+every one of them without a new codec layer; hamba and iskorotkov cannot.
 
 Probed by `TestFeatureParity`, `TestDynamicShapes` and the skip reasons recorded
 in `encodings_test.go`, `ocf_test.go` and `pipeline_test.go`. Versions are the ones
@@ -147,22 +148,9 @@ are written against that shape.
 | goavro | yes | yes | yes |
 
 Complete parity, as with binary and single-object encoding; the only skips are
-goavro's typed arms. goavro and hamba name codecs
-with the same strings; twmb needs an explicit `ocf.DeflateCodec(...)` or
+goavro's typed arms. goavro and hamba name codecs with the same strings; twmb needs an explicit `ocf.DeflateCodec(...)` or
 `ocf.SnappyCodec()` since it defaults to null. Every reader resolves compression
 from the file header, so no reader-side option is needed anywhere.
 
 This matters because OCF is the only Avro path upstream `redpanda-data/benthos`
 has (`internal/codec/reader.go`), so a conclusion here applies to both trees.
-
-## Summary
-
-Among the replacement candidates, only twmb implements every path Bento runs
-today without a new codec layer. hamba and iskorotkov lack the textual codec
-four Bento call sites require and need a coercion walker for the encode path.
-
-goavro is not a candidate but the incumbent, and it covers Bento's existing
-paths by definition — it is what implements them. Its two weaknesses are of
-different kinds: no evolution story at all, and a union representation that is
-the compatibility constraint any migration has to shim, since users' Bloblang
-mappings are written against it.

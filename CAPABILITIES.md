@@ -4,14 +4,14 @@ What each codec can and cannot do. For Bento this decides more than any timing
 in [RESULTS.md](RESULTS.md): two of the three replacement candidates cannot
 implement its existing paths at all.
 
-Probed by `TestFeatureParity` and the skip reasons recorded in
-`encodings_test.go`, `ocf_test.go` and `pipeline_test.go`. Versions are the ones
+Probed by `TestFeatureParity`, `TestDynamicShapes` and the skip reasons recorded
+in `encodings_test.go`, `ocf_test.go` and `pipeline_test.go`. Versions are the ones
 pinned in `go.mod`: hamba v2.31.0 (final, archived), iskorotkov main at
 `362766d` (v2.34.0 plus 6 commits), twmb main at `16bc6f5` (v1.9.0 plus 30
 commits), goavro master at `c69e26c` (v2.15.0 plus 1 commit, unchanged since
-2026-01-21). The textual-codec rows are hard-coded skips, not probes; they
-were re-checked against those commits by grepping the module source, not by
-running anything.
+2026-01-21). The textual-codec rows and goavro's missing schema resolution are
+hard-coded skips, not probes; the textual ones were re-checked against those
+commits by grepping the module source, not by running anything.
 
 ## Wire encodings
 
@@ -80,13 +80,14 @@ them, so a producer that did use base64 would need a different rule again.
 
 A minimal schema-driven coercion walker (float64 to int/long/float, string to
 bytes, enum symbols, union branch selection — no logical types, no
-defaults, no aliases) rescued all four fixtures for both. It came to **220
-lines**, near-duplicated across the two because `hamba.Schema` and
-`isko.Schema` are structurally identical but nominally distinct types.
+defaults, no aliases) rescues all four fixtures for both. It is **98 lines**
+(`coerceJSON`) and walks a hamba schema for both arms: `isko.Schema` is a distinct
+Go type with the same accessors, so a program that keeps both libraries needs a
+second copy or a second parsed schema.
 
 For scale, `redpanda-data/connect` deleted a 571-line
 `normalize_for_avro_schema.go` when it moved to twmb in
-[#4195](https://github.com/redpanda-data/connect/pull/4195). 220 lines is ~38%
+[#4195](https://github.com/redpanda-data/connect/pull/4195). 98 lines is ~17%
 of that for something explicitly minimal, so it is a floor on the real cost, not
 an estimate of it.
 
@@ -145,7 +146,8 @@ are written against that shape.
 | twmb | yes | yes | yes |
 | goavro | yes | yes | yes |
 
-Complete parity, no skips — the only area with any. goavro and hamba name codecs
+Complete parity, as with binary and single-object encoding; the only skips are
+goavro's typed arms. goavro and hamba name codecs
 with the same strings; twmb needs an explicit `ocf.DeflateCodec(...)` or
 `ocf.SnappyCodec()` since it defaults to null. Every reader resolves compression
 from the file header, so no reader-side option is needed anywhere.

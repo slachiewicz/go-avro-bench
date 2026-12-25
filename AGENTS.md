@@ -7,7 +7,7 @@ This file provides guidance to coding agents working in this repository.
 A benchmark and conformance harness comparing four Go Avro codecs on equal
 terms — `hamba/avro/v2` (archived), `iskorotkov/avro/v2` (hamba fork),
 `twmb/avro` and `linkedin/goavro/v2` — written to decide which codec Bento
-(`redpanda-data/connect`) should stand on. It is a working draft: the README
+(`warpstreamlabs/bento`) should stand on. It is a working draft: the README
 says not to cite the numbers as settled, and conclusions have been reversed
 during writing. The deliverables are the prose files, not a library:
 `RESULTS.md` (timings), `CAPABILITIES.md` (what each codec can do),
@@ -18,20 +18,19 @@ during writing. The deliverables are the prose files, not a library:
 ```sh
 make test                     # go test ./...  — conformance, round-trip, feature parity
 make shapes                   # TestDynamicShapes -v: what each codec returns for the same bytes
-make bench                    # all benchmarks, -count=10, -timeout 30m, tee'd to bench.txt (gitignored)
-make stat                     # benchstat bench.txt
+make bench                    # all benchmarks, -count=10, tee'd to bench.txt (gitignored)
+make stat                     # benchstat bench.txt, one column per library
 go vet ./...
 ```
 
-`benchstat` is not on PATH here; use
-`go run golang.org/x/perf/cmd/benchstat@latest -col /lib bench.txt`.
-`-col /lib` pivots the per-library leaf of the benchmark name into columns,
-which is why every benchmark nests `<family>/<schema>/.../<lib>`.
+`benchstat` is not on PATH here; `make stat` runs it with `go run`. Every
+benchmark nests `<family>/<schema>/.../<lib>`; `benchstat -col` pivots only on
+`key=value` name parts, so `make stat` rewrites the leaf to `lib=<lib>` first.
 
 Single test or benchmark:
 
 ```sh
-go test -run 'TestFeatureParity/nullable_union' -v .
+go test -run 'TestFeatureParity/logical_types' -v .
 go test -run '^$' -bench 'BenchmarkDecodeDynamic/union' -benchmem -count=10 .
 ```
 
@@ -49,8 +48,9 @@ before attributing a shift to a library.
 
 One package, `avrobench`, no `main`. Non-test code is two files:
 
-- `types.go` — the typed destinations (`Flat`, `Superhero`, `Event`, `Wide`)
-  with `avro:"..."` tags, which hamba, iskorotkov and twmb all honour.
+- `types.go` — the typed destinations `Flat`, `Superhero` and `Event` (`Wide` is
+  in `fixtures.go`) with `avro:"..."` tags, which hamba, iskorotkov and twmb all
+  honour.
 - `fixtures.go` — `Cases`, the corpus. Each `Case` is a schema (embedded from
   `schemas/*.avsc`), a typed value, and a `Payload` encoded **once, with
   hamba, at init**, so every decoder reads identical bytes.
@@ -67,8 +67,11 @@ Benchmark families, one per file, and the raw file each was collected into:
 | `encodings_test.go` | `EncodingDecode`, `EncodingEncode` | binary / textual / single-object wire encodings (`part4`) |
 | `ocf_test.go` | `OCFRead`, `OCFWrite` | object container files, null/deflate/snappy, 1000 records per op (`part5`) |
 
-Tests: `conformance_test.go` (`TestDynamicShapes`, `TestRoundTripTyped` —
-each struct codec must reproduce the fixture bytes exactly) and
+Tests: `conformance_test.go` (`TestDynamicShapes`; `TestDecodeTypedValues` —
+each struct codec reads the fixture value from the shared payload;
+`TestRoundTripTyped` — its own output decodes to the same value, not to the same
+bytes), one value check beside each family that builds its own input
+(`TestEncodeFromJSON`, `TestEncodingDecodeValues`, `TestOCFRoundTrip`) and
 `parity_test.go` (`TestFeatureParity` — a decision table, not pass/fail; it
 only fails when a codec errors or panics on spec-valid input).
 
@@ -81,8 +84,8 @@ These are the method; changing one silently changes what the numbers mean.
   labelled so the reuse artefact is visible.
 - **Typed and dynamic never share a row.** goavro has no struct mode, so its
   typed arm is `b.Skipf("goavro has no typed struct mode; see the dynamic arm")`,
-  not an omission. hamba and iskorotkov have no Avro textual codec; both skip
-  with the same reason string. Skip reasons are findings — `CAPABILITIES.md`
+  not an omission. hamba and iskorotkov have no Avro textual codec; each skips
+  with its own reason string. Skip reasons are findings — `CAPABILITIES.md`
   is written from them and from `TestFeatureParity` output. Reuse the existing
   reason strings verbatim.
 - **Library as the leaf of the benchmark name**, always one of
@@ -90,12 +93,16 @@ These are the method; changing one silently changes what the numbers mean.
   `conformance_test.go`), with import aliases `hamba`, `isko`, `twmb`,
   `goavro`. Pipeline benchmarks add dialect suffixes (`goavro-plain`,
   `goavro-stdjson`, `twmb-bare`, `twmb-wrapped`) because goavro's two codec
-  constructors and twmb's `TaggedUnions()` produce different JSON; the decode
+  constructors and twmb's `TaggedUnions()` produce different JSON, `DecodeStage`
+  adds `-native`/`-textual`, and `CodecCacheEffect` has hamba alone; the decode
   families add `twmb-alias` (`AliasInput()`, zero-copy strings) as a
   labelled variant, like `DecodeTypedReused`, never as the default arm.
 - **twmb's `Resolve(writer, reader)` reverses hamba's
   `Resolve(reader, writer)`.** A port between them compiles and resolves
   backwards.
+- **OCF blocks hold the same number of records in every library**
+  (`ocfBlockRecords`). The defaults differ, and each block costs a compressor
+  run, so the default settings compare block sizes, not codecs.
 - **Dependencies are pinned at branch tips** (pseudo-versions in `go.mod`),
   except hamba at v2.31.0, its final release. Bumping a pin is a result in
   itself (`RESULTS.md`, "Library version is worth as much as library choice");
@@ -109,7 +116,7 @@ These are the method; changing one silently changes what the numbers mean.
 
 New schema: `schemas/<name>.avsc` + `//go:embed` var, a struct in `types.go`,
 a value constructor and an entry in the `Cases` init loop in `fixtures.go`,
-and a case in `NewTyped()`. `TestRoundTripTyped` then checks every struct
+and a case in `NewTyped()`. `TestDecodeTypedValues` then checks every struct
 codec against the hamba-encoded bytes.
 
 New library: add it to `libs`, `decodeDynamic` and `probeDynamic`, then an arm
@@ -120,5 +127,5 @@ in every family, skipping with a stated reason wherever it cannot do the work.
 Never write a number that was not read from `part*.txt` or fresh benchmark
 output in the same session; recompute ratios from those values. Tables in
 `RESULTS.md` cite the family and file they came from. Bento call-site
-references (`serde_avro.go:203` etc.) are to `redpanda-data/connect` and
+references (`serde_avro.go:203` etc.) are to `warpstreamlabs/bento` and
 should be re-checked against the current tree before being repeated.

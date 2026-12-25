@@ -88,7 +88,11 @@ func logRecord(t *testing.T, lib string, out any, keys ...string) {
 		return
 	}
 	for _, k := range keys {
-		logField(t, lib, k, m[k])
+		if v, ok := m[k]; ok {
+			logField(t, lib, k, v)
+		} else {
+			t.Logf("%-10s %-14s absent", lib, k)
+		}
 	}
 }
 
@@ -287,7 +291,8 @@ func testDefaultMissingField(t *testing.T) {
 		}
 		payload, err := encode()
 		if err != nil {
-			t.Errorf("%s: encode from map missing default field: %v", lib, err)
+			// The spec applies defaults when reading, so refusing to encode is valid.
+			t.Logf("%s: encode from map missing default field: %v", lib, err)
 			continue
 		}
 		out, err := probeDynamic(lib, evoReaderSchemaJSON, payload)

@@ -1,7 +1,7 @@
 # Go Avro libraries: who uses what, and where the archived ones went
 
 Reference notes gathered while working out which codec Bento should stand on.
-Every claim here is checkable from the command shown beside it.
+Where a claim came from a command, the command is shown beside it.
 
 ## There is no official Go implementation
 
@@ -24,18 +24,18 @@ reference implementation" is not available as a tie-breaker.
 
 Two things about `twmb/avro` that the table cannot show. Its tagging had
 stalled — nothing between `v1.7.2` on 2026-04-30 and `v1.8.0` on 2026-08-14,
-while main pulled 25-35% ahead of the tag at dynamic decode and 58% at parse
+while main pulled 19-35% ahead of the tag at dynamic decode and 58% at parse
 ([RESULTS.md](RESULTS.md)) — and `v1.9.0` followed on 2026-09-06, so that
 signal has since cleared. Main still runs ahead of the tag, though: 30 commits
-landed on the day `v1.9.0` was cut, and `redpanda-data/connect` pins a commit,
-not a tag. And it is one maintainer at 33 stars — against `hamba`'s 509 at the
+landed on the day `v1.9.0` was cut. `redpanda-data/connect` pins that tag. And it is one maintainer at 33 stars — against `hamba`'s 509 at the
 point it was archived, which is a reminder that stars did not keep that one
 alive either.
 
 Between 2026-08-11 and 2026-09-06 twmb also added `SkipUnknown` (decode into a
 struct that omits fields), `AliasInput` (zero-copy strings and bytes), and
-`ocf.WithDecodeOpts`, and its byte slices now share the string slab — the
-allocation profile in [RESULTS.md](RESULTS.md) predates those.
+`ocf.WithDecodeOpts`, and its byte slices now share the string slab. The main
+tables in [RESULTS.md](RESULTS.md) predate those; its "Pins moved" section
+measures them.
 `iskorotkov/avro` dropped `json-iterator` for the standard library and fixed
 `soe.Codec.Encode` handing consecutive callers the same backing array — a
 hamba v2.31.0 bug that is now permanent there, see
@@ -56,11 +56,7 @@ fix against the fork: `github.com/iskorotkov/avro/v2 < 2.33.0`, patched in
 Two migration targets have emerged, and they are not equivalent:
 
 - **`iskorotkov/avro/v2`** — a fork. Same API, same behaviour, CVE patched.
-  A drop-in, and a bet on a 19-star repository staying alive. It also keeps
-  its dependencies moving: hamba's frozen `go.mod` now resolves to
-  `mapstructure` 2.5.0, which costs its schema parser a third more
-  allocations ([RESULTS.md](RESULTS.md), "Pins moved"), while the fork's
-  count did not change.
+  A drop-in, and a bet on a 19-star repository staying alive.
 - **`twmb/avro`** — a rewrite, not a fork. Different API, actively developed,
   and explicitly aiming to combine what `goavro` and `hamba` each have.
 
@@ -100,8 +96,8 @@ github.com/hamba/avro/v2
 - **`gogen-avro` is absent entirely** — it is not a Bento dependency at any
   level.
 
-So the vulnerability surface is narrower than the module graph suggests, but not
-empty: `hamba/avro` really is linked.
+So the surface is narrower than the module graph suggests, but not empty: the
+`hamba/avro` import path really is linked, with the patched fork's code behind it.
 
 ## How each consumer uses it
 
@@ -133,7 +129,7 @@ The import is package-level, so linking `pulsar` links `hamba/avro` whether or
 not the Avro schema type is ever constructed.
 
 **Bento never constructs it.** `grep -E "AvroSchema|SchemaType" internal/impl/pulsar/*.go`
-returns nothing. Bento's Pulsar input and output move bytes. The archived
+returns nothing. Bento's Pulsar input and output move bytes. The second
 codec, the `replace` directive and the `go install` breakage it causes are all
 carried for code Bento does not execute.
 
@@ -185,7 +181,7 @@ from hamba and iskorotkov, and as `int32` from twmb and goavro.
 ## Where that leaves the options
 
 1. **Do nothing to Bento's own code; land the Pulsar fix upstream.** Removes the
-   archived codec from the binary, drops the `replace`, restores `go install`,
+   second codec from the binary, drops the `replace`, restores `go install`,
    changes no user-visible behaviour. Blocked only on pulsar-client-go#1518.
 2. **Bump `goavro` to v2.15.0.** Closes the gap with upstream. Independent of
    everything above.

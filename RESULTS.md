@@ -25,8 +25,8 @@ from an earlier run, kept because its raw file has since been overwritten.
 tables further down do, gets the ranking wrong — the second stage is the larger
 part of the cost.
 
-`DecodeStage`, goavro, `flat`: native **264.3n**, textual **960.7n**. The stage
-this file used to omit is 78% of the work.
+`DecodeStage`, goavro, `flat`: native **264.3n**, textual **960.7n** — the second
+stage is 78% of the work.
 
 ### End to end, Confluent-framed binary in, JSON bytes out
 
@@ -55,8 +55,9 @@ them is the thing a pipeline pays.
 | wide | **8.061µ** | 11.94µ | 11.46µ | 25.21µ |
 
 goavro leads `flat`. On `nested` twmb-wrapped is ahead by 3%, which is outside
-the intervals but too narrow to lean on. twmb leads `union` and `wide` outright. Encoding is the one direction where goavro is
-genuinely competitive.
+the intervals but too narrow to lean on, and the recollection below reverses it.
+twmb leads `union` and `wide` outright. Encoding is the one direction where goavro
+is genuinely competitive.
 
 `bare` and `wrapped` are the two JSON dialects: bare values against goavro's
 tagged-union envelope. Each is paired with the goavro mode that speaks the same
@@ -68,7 +69,7 @@ at ±0-1%. Union-heavy records are exactly where that mode gets chosen.
 ### What the coercion walker costs
 
 hamba and iskorotkov cannot encode a `json.Unmarshal` value at all, so those
-arms are absent above. With the 220-line walker from
+arms are absent above. With the coercion walker from
 [CAPABILITIES.md](CAPABILITIES.md) in front of them:
 
 | Schema | hamba | iskorotkov | twmb-bare (no walker) |
@@ -85,8 +86,18 @@ so this understates the gap.
 
 ## Object container files
 
-The one family where all four libraries support everything — null, deflate and
-snappy, no skips. `OCFWrite`, 1000 records, deflate:
+All four libraries support null, deflate and snappy; only goavro's typed arms are
+skipped.
+
+> **The deflate ranking below measured block size, not codecs.** When it was
+> collected, hamba and iskorotkov cut a block every 100 records, twmb every
+> 64 KiB (1-3 blocks here) and goavro wrote one block, and each block costs a new
+> compressor of about 1 MB. The harness now gives every library 100-record
+> blocks. On `flat`, typed, that takes twmb from 1.29 MB to 10.79 MB per op,
+> against hamba's 10.84 MB. The timings have not been recollected, so do not rank
+> codecs by the deflate or container-read figures in this file.
+
+`OCFWrite`, 1000 copies of one record, deflate, default block sizes:
 
 | | hamba | iskorotkov | twmb | goavro |
 | --- | ---: | ---: | ---: | ---: |
@@ -104,7 +115,6 @@ other shapes, and dynamic 2.5-3.8× faster depending on shape. goavro leads the
 dynamic column everywhere except `wide`, where twmb takes it back by 1.39×.
 goavro has no typed mode to offer.
 
-
 ## Library version is worth as much as library choice
 
 The same `twmb/avro` code path, tag `v1.7.2` against main
@@ -121,7 +131,7 @@ The same `twmb/avro` code path, tag `v1.7.2` against main
 When that was measured twmb had not cut a tag since 2026-04-30, so anyone
 benchmarking it from its latest release was measuring something materially
 slower than its main. `v1.8.0` (2026-08-14) and `v1.9.0` (2026-09-06) have
-since closed that gap. `redpanda-data/connect` pins a commit, not a tag.
+since closed that gap.
 
 hamba, iskorotkov and goavro reproduced within a few percent across those two
 runs, so this is the library moving, not the harness.
@@ -217,8 +227,8 @@ apparent cost.
 goavro and twmb are close now; twmb's previous tag was 2.4× slower than twmb is today.
 twmb allocates least: 190 against goavro's 271 and hamba's 621.
 
-Parsing costs roughly 20–70× a single decode either way, so whether a pipeline
-caches a codec per schema matters more than which codec it caches.
+Parsing costs 19× to 277× a single decode, depending on schema, codec and mode,
+so whether a pipeline caches a codec per schema matters more than which codec it caches.
 
 ## Pins moved, 2026-09-17: a full recollection
 
@@ -232,9 +242,10 @@ on 2026-09-18, `-count=10`, one process each, 4,420 samples; raw data is in
 benchstat over that against the committed `part*.txt`.
 
 The tables above were **not** replaced. The recollection was noisier than the
-committed data in four families — mean interval width `Parse` ±10.5%,
-`SREncode` ±8.7%, `DecodeStage` ±6.7%, `OCFWrite` ±6.2%, against ±2.4%, ±0.2%,
-±0.1% and ±0.3% in the committed runs — so the `ns/op` claims here lean on the
+committed data, most in six families — mean interval width `Parse` ±10.5%,
+`SREncode` ±8.7%, `DecodeStage` ±6.7%, `OCFWrite` ±6.2%, `SREncodeCoerced` ±5.9%
+and `SRDecode` ±3.8%, against ±2.4%, ±0.2%, ±0.1%, ±0.3%, ±0.0% and ±0.8% in the
+committed runs — so the `ns/op` claims here lean on the
 tight rows and on isolated reruns; `allocs/op` and `B/op` are exact either
 way.
 
@@ -275,19 +286,22 @@ twmb result — `twmb-bare` is `json.Unmarshal` then `Encode` — and it reaches
 every arm that goes through the standard library: hamba and iskorotkov
 `SRDecode` (they `json.Marshal` the decoded tree because they have no textual
 codec; `flat` 35 → 41 allocs at −20% B/op, `nested` 107 → 89 at −32%, and
-+11% to +35% ns), `twmb-bare` `SREncode` (+25% to +46% ns, `flat` 29 → 25
-allocs), all `SREncodeCoerced` arms, and goavro's std-JSON mode, which got
+−3% to +35% ns), `twmb-bare` `SREncode` (+30% to +46% ns, `flat` 29 → 25
+allocs), every `SREncodeCoerced` arm except `twmb-wrapped`, and goavro's std-JSON mode, which got
 faster: `SREncode/wide/goavro-stdjson` 25.21µ → 22.41µ, 560 → 452 allocs,
 −36% B/op. `twmb-wrapped` (`DecodeJSON`) and `goavro-plain`
-(`NativeFromTextual`) parse their own JSON and did not move.
+(`NativeFromTextual`) parse their own JSON and kept their allocation counts;
+`twmb-wrapped` still read +25% ns on `flat` and +10% on `nested`, cause unknown.
 
-That shifts one ranking. `SREncode/union`: `goavro-plain` 3.168µ now edges
+Two `SREncode` rankings shift. On `nested`, `goavro-stdjson` at 3.483µ now leads
+`twmb-wrapped` at 4.101µ, where the committed table had `twmb-wrapped` in front by
+3%. On `union`: `goavro-plain` 3.168µ now edges
 `twmb-wrapped` 3.422µ (±17%) and `twmb-bare` 3.701µ, where the committed
 table had `twmb-bare` at 2.845µ in front. The end-to-end decode ranking
 survives untouched: twmb leads `SRDecode` on every schema, by 1.37× (`flat`),
 1.46× (`nested`), 1.18× (`union`) and 1.47× (`wide`) over goavro's faster
-mode, and by 1.48× to 2.91× over hamba, whose gap widened because its arm
-pays the `encoding/json` cost twice.
+mode, and by 1.48× to 2.91× over hamba. That gap widened on every schema except
+`nested` (2.09× to 2.06×).
 
 For Bento this outranks any Avro number in this section: `schema_registry_encode`
 takes JSON in through `encoding/json`, so a Go 1.27 build changes that path's
@@ -304,11 +318,12 @@ cost before any codec swap does.
 | twmb, typed | 871.2µ | 904.8µ | +4% | +29% |
 | goavro, dynamic | 2.507m | **2.369m** | −5% | +15% |
 
-hamba, iskorotkov and goavro deflate through the standard library's
-`compress/flate`; an isolated rerun of `OCFWrite/flat/deflate/typed/hamba`
+All four deflate through the standard library's `compress/flate` at these pins; an
+isolated rerun of `OCFWrite/flat/deflate/typed/hamba`
 under Go 1.26.5 and 1.27.1 with identical pins gives 8.2 MB against 10.8 MB
-per op and +18% ns, so that is Go. twmb deflates through `klauspost/compress`
-and moved 4%. The klauspost bump is visible elsewhere: twmb's snappy `B/op` on
+per op and +18% ns, so that is Go. hamba and iskorotkov pay it ten times per
+container, twmb three times and goavro once, because their default block sizes
+differ. The klauspost bump is visible elsewhere: twmb's snappy `B/op` on
 `wide` fell from 1018 KiB to 592 KiB (−42%), and the same isolated rerun shows
 no Go 1.26/1.27 difference for it.
 
@@ -317,9 +332,10 @@ no Go 1.26/1.27 difference for it.
 hamba's schema parser is built on `go-viper/mapstructure`. `Parse` allocations
 went from 621 to 829 on `flat` (+33%), 1020 → 1368 `nested`, 923 → 1207
 `union`, 4092 → 5262 `wide`, at +8% B/op — identical under Go 1.26.5 and
-1.27.1, so it is the dependency. iskorotkov's counts did not change. An
-archived library cannot pin its way out of this; it is a cost of standing
-still that the fork does not pay.
+1.27.1, so it is the dependency. The fork pays about the same: `Parse` had no
+iskorotkov arm in this recollection, but `OCFRead/flat/null/typed`, which parses
+the header schema once per op, went from 1729 to 1924 allocations against hamba's
+1729 to 1937. The arm added since reads 802 on `flat` and 5075 on `wide`.
 
 ### Typed decode, recollected
 

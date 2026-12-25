@@ -3,9 +3,8 @@
 > **Work in progress — a proof of concept, not official results.**
 >
 > A working draft, published so the method can be argued with. The harness is
-> young, the numbers come from one laptop under load, several families are still
-> being collected, and conclusions have already been overturned twice during
-> the writing. Do not cite anything here as settled. If a number matters to you,
+> young, the numbers come from one laptop under load, and conclusions have
+> already been overturned during the writing. Do not cite anything here as settled. If a number matters to you,
 > re-run it: `make bench && make stat`.
 
 Comparing Go Avro codecs on equal terms, to pick one deliberately.
@@ -44,21 +43,24 @@ behaviour so the gap is visible and labelled rather than silently folded into a
 comparison.
 
 **Dynamic and typed measured apart.** `BenchmarkDecodeDynamic` decodes into
-`any`; `BenchmarkDecodeTyped` into a struct. goavro has no struct mode, so it
-appears only in the dynamic set — an API difference reported as one, not
+`any`; `BenchmarkDecodeTyped` into a struct. goavro has no struct mode, so its
+typed arms are skipped with that reason — an API difference reported as one, not
 smuggled into a single ranking.
 
 **Schemas that exercise the divergences.** `flat` (primitives), `nested`
-(the `nrwiersma` record, for continuity) and `union` (nullable unions, enum,
-map, array, bytes — the shape Confluent schema-registry traffic takes).
+(the `nrwiersma` record, for continuity), `union` (nullable unions, enum,
+map, array, bytes — the shape Confluent schema-registry traffic takes) and `wide`
+(44 fields, mostly nullable unions).
 
 **Schema compilation timed separately.** `BenchmarkParse`, because a pipeline
 caching one codec per schema and a pipeline compiling per message have different
 costs.
 
-**One payload, every decoder.** Fixtures are encoded once; `TestRoundTripTyped`
-asserts each struct-mode codec reproduces those exact bytes, so nobody is
-measured against a payload only their own encoder agrees with.
+**One payload, every decoder.** Fixtures are encoded once, and
+`TestDecodeTypedValues` checks that each struct-mode codec reads the original
+value back from those bytes. `TestRoundTripTyped` checks that what each one
+writes decodes to the same value. It does not compare bytes: array and map
+blocks have more than one valid encoding.
 
 ## Libraries
 
@@ -91,9 +93,9 @@ and latency measurements on one box; `allocs/op` is stable and comparable,
 ## Results
 
 [RESULTS.md](RESULTS.md). The short version: for dynamic decoding — the mode a
-schema-driven pipeline runs in — goavro is 3.0× faster than hamba on primitives
-and 2.6× on nested records, losing only on unions, where it allocates about
-twice as much. The published ranking inverts once both codecs are asked for the
+schema-driven pipeline runs in — goavro is 3.3× faster than hamba on primitives,
+2.7× on nested records and 1.3× on unions. twmb overtakes goavro once unions
+appear, and wins the full binary-to-JSON path on every schema. The published ranking inverts once both codecs are asked for the
 same output shape, because it compares hamba's typed path against goavro's
 dynamic one.
 

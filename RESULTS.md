@@ -1,7 +1,8 @@
 # Results
 
 `go1.26.5 darwin/arm64`, Apple M1, `-count=10`, `benchstat -col /lib`.
-Regenerate with `make bench && make stat`.
+Regenerate with `make bench && make stat`; that runs every family in one process,
+while these were collected one family per process.
 
 Library versions are branch tips, not tags — which turns out to matter, see
 below. hamba is pinned at v2.31.0 because that is its final release.

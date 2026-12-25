@@ -9,6 +9,100 @@ import (
 	twmb "github.com/twmb/avro"
 )
 
+// noTypedMode is why goavro has no number in any typed family.
+const noTypedMode = "goavro has no typed struct mode; see the dynamic arm"
+
+func benchDynamicDecode(b *testing.B, c Case) {
+	b.Run("hamba", func(b *testing.B) {
+		s := hamba.MustParse(c.SchemaJSON)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			var out any
+			if err := hamba.Unmarshal(s, c.Payload, &out); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("iskorotkov", func(b *testing.B) {
+		s := isko.MustParse(c.SchemaJSON)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			var out any
+			if err := isko.Unmarshal(s, c.Payload, &out); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("twmb", func(b *testing.B) {
+		s := twmb.MustParse(c.SchemaJSON)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			var out any
+			if _, err := s.Decode(c.Payload, &out); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("goavro", func(b *testing.B) {
+		codec, err := goavro.NewCodec(c.SchemaJSON)
+		if err != nil {
+			b.Fatal(err)
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if _, _, err := codec.NativeFromBinary(c.Payload); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}
+
+func benchTypedDecode(b *testing.B, c Case) {
+	b.Run("hamba", func(b *testing.B) {
+		s := hamba.MustParse(c.SchemaJSON)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if err := hamba.Unmarshal(s, c.Payload, c.NewTyped()); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("iskorotkov", func(b *testing.B) {
+		s := isko.MustParse(c.SchemaJSON)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if err := isko.Unmarshal(s, c.Payload, c.NewTyped()); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("twmb", func(b *testing.B) {
+		s := twmb.MustParse(c.SchemaJSON)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if _, err := s.Decode(c.Payload, c.NewTyped()); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("goavro", func(b *testing.B) {
+		b.Skip(noTypedMode)
+	})
+}
+
 // BenchmarkDecodeDynamic decodes into an untyped destination — map[string]any or
 // the codec's native equivalent. This is the shape a schema-driven pipeline
 // needs, because the schema is not known when the binary is built.
@@ -18,47 +112,13 @@ import (
 func BenchmarkDecodeDynamic(b *testing.B) {
 	for _, c := range Cases {
 		b.Run(c.Name, func(b *testing.B) {
-			b.Run("hamba", func(b *testing.B) {
-				s := hamba.MustParse(c.SchemaJSON)
-				b.ReportAllocs()
-				b.ResetTimer()
-				for i := 0; i < b.N; i++ {
-					var out any
-					if err := hamba.Unmarshal(s, c.Payload, &out); err != nil {
-						b.Fatal(err)
-					}
-				}
-			})
-
-			b.Run("iskorotkov", func(b *testing.B) {
-				s := isko.MustParse(c.SchemaJSON)
-				b.ReportAllocs()
-				b.ResetTimer()
-				for i := 0; i < b.N; i++ {
-					var out any
-					if err := isko.Unmarshal(s, c.Payload, &out); err != nil {
-						b.Fatal(err)
-					}
-				}
-			})
-
-			b.Run("twmb", func(b *testing.B) {
-				s := twmb.MustParse(c.SchemaJSON)
-				b.ReportAllocs()
-				b.ResetTimer()
-				for i := 0; i < b.N; i++ {
-					var out any
-					if _, err := s.Decode(c.Payload, &out); err != nil {
-						b.Fatal(err)
-					}
-				}
-			})
+			benchDynamicDecode(b, c)
 
 			// twmb-alias is the same decode with AliasInput, which twmb added
 			// on 2026-08-18: strings and byte slices point into the payload
 			// instead of being copied. Only a consumer that owns each
 			// message's buffer for as long as it holds the value can use it,
-			// so it is a separate arm, not a replacement for the one above.
+			// so it is a separate arm, not a replacement for the twmb one.
 			b.Run("twmb-alias", func(b *testing.B) {
 				s := twmb.MustParse(c.SchemaJSON)
 				b.ReportAllocs()
@@ -70,61 +130,15 @@ func BenchmarkDecodeDynamic(b *testing.B) {
 					}
 				}
 			})
-
-			b.Run("goavro", func(b *testing.B) {
-				codec, err := goavro.NewCodec(c.SchemaJSON)
-				if err != nil {
-					b.Fatal(err)
-				}
-				b.ReportAllocs()
-				b.ResetTimer()
-				for i := 0; i < b.N; i++ {
-					if _, _, err := codec.NativeFromBinary(c.Payload); err != nil {
-						b.Fatal(err)
-					}
-				}
-			})
 		})
 	}
 }
 
-// BenchmarkDecodeTyped decodes into a generated Go struct. goavro is absent
-// because it has no struct mode; that is the trade, not a gap in the harness.
+// BenchmarkDecodeTyped decodes into a Go struct.
 func BenchmarkDecodeTyped(b *testing.B) {
 	for _, c := range Cases {
 		b.Run(c.Name, func(b *testing.B) {
-			b.Run("hamba", func(b *testing.B) {
-				s := hamba.MustParse(c.SchemaJSON)
-				b.ReportAllocs()
-				b.ResetTimer()
-				for i := 0; i < b.N; i++ {
-					if err := hamba.Unmarshal(s, c.Payload, c.NewTyped()); err != nil {
-						b.Fatal(err)
-					}
-				}
-			})
-
-			b.Run("iskorotkov", func(b *testing.B) {
-				s := isko.MustParse(c.SchemaJSON)
-				b.ReportAllocs()
-				b.ResetTimer()
-				for i := 0; i < b.N; i++ {
-					if err := isko.Unmarshal(s, c.Payload, c.NewTyped()); err != nil {
-						b.Fatal(err)
-					}
-				}
-			})
-
-			b.Run("twmb", func(b *testing.B) {
-				s := twmb.MustParse(c.SchemaJSON)
-				b.ReportAllocs()
-				b.ResetTimer()
-				for i := 0; i < b.N; i++ {
-					if _, err := s.Decode(c.Payload, c.NewTyped()); err != nil {
-						b.Fatal(err)
-					}
-				}
-			})
+			benchTypedDecode(b, c)
 
 			// See twmb-alias under BenchmarkDecodeDynamic.
 			b.Run("twmb-alias", func(b *testing.B) {
@@ -160,6 +174,18 @@ func BenchmarkDecodeTypedReused(b *testing.B) {
 				}
 			})
 
+			b.Run("iskorotkov", func(b *testing.B) {
+				s := isko.MustParse(c.SchemaJSON)
+				dst := c.NewTyped()
+				b.ReportAllocs()
+				b.ResetTimer()
+				for i := 0; i < b.N; i++ {
+					if err := isko.Unmarshal(s, c.Payload, dst); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+
 			b.Run("twmb", func(b *testing.B) {
 				s := twmb.MustParse(c.SchemaJSON)
 				dst := c.NewTyped()
@@ -170,6 +196,10 @@ func BenchmarkDecodeTypedReused(b *testing.B) {
 						b.Fatal(err)
 					}
 				}
+			})
+
+			b.Run("goavro", func(b *testing.B) {
+				b.Skip(noTypedMode)
 			})
 		})
 	}
@@ -184,6 +214,14 @@ func BenchmarkParse(b *testing.B) {
 				b.ReportAllocs()
 				for i := 0; i < b.N; i++ {
 					if _, err := hamba.Parse(c.SchemaJSON); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+			b.Run("iskorotkov", func(b *testing.B) {
+				b.ReportAllocs()
+				for i := 0; i < b.N; i++ {
+					if _, err := isko.Parse(c.SchemaJSON); err != nil {
 						b.Fatal(err)
 					}
 				}

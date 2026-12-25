@@ -37,8 +37,8 @@ type Superhero struct {
 }
 
 // Event carries nullable unions, an enum and a map. This is the shape Confluent
-// schema-registry traffic actually takes, and the one where codecs diverge most
-// in both speed and in the value they hand back.
+// schema-registry traffic takes, and the one where codecs diverge most in the
+// value they hand back.
 type Event struct {
 	ID      string            `avro:"id"`
 	Source  string            `avro:"source"`

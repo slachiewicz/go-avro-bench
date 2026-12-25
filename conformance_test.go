@@ -2,34 +2,19 @@ package avrobench
 
 import (
 	"fmt"
+	"maps"
 	"reflect"
-	"sort"
+	"slices"
 	"testing"
 
 	hamba "github.com/hamba/avro/v2"
 	isko "github.com/iskorotkov/avro/v2"
-	goavro "github.com/linkedin/goavro/v2"
 	twmb "github.com/twmb/avro"
 )
 
 func decodeDynamic(t *testing.T, lib, schemaJSON string, payload []byte) any {
 	t.Helper()
-	var out any
-	var err error
-	switch lib {
-	case "hamba":
-		err = hamba.Unmarshal(hamba.MustParse(schemaJSON), payload, &out)
-	case "iskorotkov":
-		err = isko.Unmarshal(isko.MustParse(schemaJSON), payload, &out)
-	case "twmb":
-		_, err = twmb.MustParse(schemaJSON).Decode(payload, &out)
-	case "goavro":
-		var codec *goavro.Codec
-		codec, err = goavro.NewCodec(schemaJSON)
-		if err == nil {
-			out, _, err = codec.NativeFromBinary(payload)
-		}
-	}
+	out, err := probeDynamic(lib, schemaJSON, payload)
 	if err != nil {
 		t.Fatalf("%s: %v", lib, err)
 	}
@@ -49,28 +34,22 @@ func TestDynamicShapes(t *testing.T) {
 				got := decodeDynamic(t, lib, c.SchemaJSON, c.Payload)
 				m, ok := got.(map[string]any)
 				if !ok {
-					t.Logf("%-11s -> %T (not a map)", lib, got)
+					t.Errorf("%s: decoded to %T, not a record", lib, got)
 					continue
 				}
-				keys := make([]string, 0, len(m))
-				for k := range m {
-					keys = append(keys, k)
-				}
-				sort.Strings(keys)
-				for _, k := range keys {
-					t.Logf("%-11s %-14s %-22T %v", lib, k, m[k], summarise(m[k]))
+				for _, k := range slices.Sorted(maps.Keys(m)) {
+					logField(t, lib, k, m[k])
 				}
 			}
 		})
 	}
 }
 
+// summarise prints maps in full, because goavro names a union branch in the key.
 func summarise(v any) string {
 	switch t := v.(type) {
 	case []byte:
 		return fmt.Sprintf("%d bytes", len(t))
-	case map[string]any:
-		return fmt.Sprintf("map with %d keys", len(t))
 	case []any:
 		return fmt.Sprintf("slice of %d", len(t))
 	default:
@@ -78,43 +57,78 @@ func summarise(v any) string {
 	}
 }
 
-// TestRoundTripTyped re-encodes the fixture value with each struct-mode codec
-// and checks the result decodes back to the same value. Byte equality is the
-// wrong assertion: Avro leaves the block byte-count optional on arrays and maps,
-// so two spec-valid encoders disagree on length, and Go map iteration order
-// makes map blocks non-deterministic within one encoder.
-func TestRoundTripTyped(t *testing.T) {
-	for _, c := range Cases {
-		t.Run(c.Name, func(t *testing.T) {
-			enc := map[string]func() ([]byte, error){
-				"hamba":      func() ([]byte, error) { return hamba.Marshal(hamba.MustParse(c.SchemaJSON), c.Value) },
-				"iskorotkov": func() ([]byte, error) { return isko.Marshal(isko.MustParse(c.SchemaJSON), c.Value) },
-				"twmb":       func() ([]byte, error) { return twmb.MustParse(c.SchemaJSON).Encode(c.Value) },
-			}
-			names := make([]string, 0, len(enc))
-			for lib := range enc {
-				names = append(names, lib)
-			}
-			sort.Strings(names)
+// structCodecs are the codecs with a typed mode. decode returns the bytes it did
+// not consume.
+var structCodecs = []struct {
+	lib    string
+	encode func(schemaJSON string, v any) ([]byte, error)
+	decode func(schemaJSON string, b []byte, dst any) (rest []byte, err error)
+}{
+	{
+		"hamba",
+		func(s string, v any) ([]byte, error) { return hamba.Marshal(hamba.MustParse(s), v) },
+		func(s string, b []byte, dst any) ([]byte, error) {
+			return nil, hamba.Unmarshal(hamba.MustParse(s), b, dst)
+		},
+	},
+	{
+		"iskorotkov",
+		func(s string, v any) ([]byte, error) { return isko.Marshal(isko.MustParse(s), v) },
+		func(s string, b []byte, dst any) ([]byte, error) {
+			return nil, isko.Unmarshal(isko.MustParse(s), b, dst)
+		},
+	},
+	{
+		"twmb",
+		func(s string, v any) ([]byte, error) { return twmb.MustParse(s).Encode(v) },
+		func(s string, b []byte, dst any) ([]byte, error) { return twmb.MustParse(s).Decode(b, dst) },
+	},
+}
 
-			for _, lib := range names {
-				b, err := enc[lib]()
-				if err != nil {
-					t.Errorf("%s encode: %v", lib, err)
-					continue
-				}
-				if len(b) != len(c.Payload) {
-					t.Logf("%s: %d bytes against the fixture's %d — optional array/map block size", lib, len(b), len(c.Payload))
-				}
+// TestDecodeTypedValues checks that each struct codec reads the fixture value
+// back from the shared payload, so the typed benchmarks time correct decodes.
+func TestDecodeTypedValues(t *testing.T) {
+	for _, c := range Cases {
+		for _, sc := range structCodecs {
+			t.Run(c.Name+"/"+sc.lib, func(t *testing.T) {
 				got := c.NewTyped()
-				if err := hamba.Unmarshal(hamba.MustParse(c.SchemaJSON), b, got); err != nil {
-					t.Errorf("%s: output does not decode: %v", lib, err)
-					continue
+				if _, err := sc.decode(c.SchemaJSON, c.Payload, got); err != nil {
+					t.Fatal(err)
 				}
 				if !reflect.DeepEqual(got, c.Value) {
-					t.Errorf("%s: round trip changed the value\n got %+v\nwant %+v", lib, got, c.Value)
+					t.Errorf("got %+v\nwant %+v", got, c.Value)
 				}
-			}
-		})
+			})
+		}
+	}
+}
+
+// TestRoundTripTyped re-encodes the fixture value with each struct-mode codec
+// and checks the result decodes back to the same value with no bytes left over.
+// Byte equality is the wrong assertion: Avro leaves the block byte-count optional
+// on arrays and maps, so two spec-valid encoders disagree on length, and Go map
+// iteration order makes map blocks non-deterministic within one encoder.
+func TestRoundTripTyped(t *testing.T) {
+	for _, c := range Cases {
+		for _, sc := range structCodecs {
+			t.Run(c.Name+"/"+sc.lib, func(t *testing.T) {
+				b, err := sc.encode(c.SchemaJSON, c.Value)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got := c.NewTyped()
+				// twmb is the reader because it reports leftover bytes.
+				rest, err := twmb.MustParse(c.SchemaJSON).Decode(b, got)
+				if err != nil {
+					t.Fatalf("output does not decode: %v", err)
+				}
+				if len(rest) != 0 {
+					t.Errorf("%d bytes left over", len(rest))
+				}
+				if !reflect.DeepEqual(got, c.Value) {
+					t.Errorf("round trip changed the value\n got %+v\nwant %+v", got, c.Value)
+				}
+			})
+		}
 	}
 }

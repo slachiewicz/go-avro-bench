@@ -2,6 +2,7 @@ package avrobench
 
 import (
 	_ "embed"
+	"encoding/binary"
 
 	hamba "github.com/hamba/avro/v2"
 )
@@ -23,10 +24,6 @@ type Case struct {
 	Value      any    // typed Go value matching the schema
 	Payload    []byte // canonical binary encoding of Value
 }
-
-func strp(s string) *string   { return &s }
-func f64p(f float64) *float64 { return &f }
-func i32p(i int32) *int32     { return &i }
 
 func flatValue() *Flat {
 	return &Flat{
@@ -59,8 +56,8 @@ func unionValue() *Event {
 	return &Event{
 		ID:      "b3d1c0de-0000-4000-8000-000000000001",
 		Source:  "MOBILE",
-		UserID:  strp("u-99213"),
-		Score:   f64p(0.8125),
+		UserID:  new("u-99213"),
+		Score:   new(0.8125),
 		Retries: nil, // exercises the null branch
 		Labels:  map[string]string{"region": "eu-west-1", "tier": "gold", "app": "checkout"},
 		Tags:    []string{"a", "b", "c", "d"},
@@ -68,75 +65,43 @@ func unionValue() *Event {
 	}
 }
 
+// wideValue sets some of each kind of union and leaves the rest null.
 func wideValue() *Wide {
-	w := &Wide{ID: "evt-000000000000001", TS: 1786000000000}
-	s := []string{"alpha", "beta", "gamma", "delta"}
-	for i := 0; i < 16; i++ {
-		if i%3 == 0 {
-			continue // leave a third of the unions null
-		}
-		v := s[i%len(s)]
-		switch i {
-		case 1:
-			w.S1 = &v
-		case 2:
-			w.S2 = &v
-		case 4:
-			w.S4 = &v
-		case 5:
-			w.S5 = &v
-		case 7:
-			w.S7 = &v
-		case 8:
-			w.S8 = &v
-		case 10:
-			w.S10 = &v
-		case 11:
-			w.S11 = &v
-		case 13:
-			w.S13 = &v
-		case 14:
-			w.S14 = &v
-		}
+	return &Wide{
+		ID: "evt-000000000000001", TS: 1786000000000,
+		S1: new("beta"), S2: new("gamma"), S4: new("alpha"), S5: new("beta"), S7: new("delta"),
+		S8: new("alpha"), S10: new("gamma"), S11: new("delta"), S13: new("beta"), S14: new("gamma"),
+		N0: new(int64(42)), N2: new(int64(42)), N4: new(int64(42)),
+		N6: new(int64(42)), N8: new(int64(42)), N10: new(int64(42)),
+		D0: new(3.14159), D2: new(3.14159), D4: new(3.14159), D6: new(3.14159),
+		B0: true, B2: true, B4: true,
 	}
-	n := int64(42)
-	w.N0, w.N2, w.N4, w.N6, w.N8, w.N10 = &n, &n, &n, &n, &n, &n
-	d := 3.14159
-	w.D0, w.D2, w.D4, w.D6 = &d, &d, &d, &d
-	w.B0, w.B2, w.B4 = true, true, true
-	return w
 }
 
-// Cases is the corpus. Payloads are encoded with hamba because it is the only
-// codec here that takes typed structs and handles unions from pointers; the
-// bytes are plain Avro and every decoder is checked against them in
-// TestConformance.
-var Cases []Case
+// Cases is the corpus. Payloads are encoded with hamba, the baseline; the bytes
+// are plain Avro, and TestDecodeTypedValues checks that every struct codec reads
+// Value back from them.
+var Cases = []Case{
+	{Name: "flat", SchemaJSON: FlatSchemaJSON, Value: flatValue()},
+	{Name: "nested", SchemaJSON: NestedSchemaJSON, Value: nestedValue()},
+	{Name: "union", SchemaJSON: UnionSchemaJSON, Value: unionValue()},
+	{Name: "wide", SchemaJSON: WideSchemaJSON, Value: wideValue()},
+}
 
 func init() {
-	for _, c := range []struct {
-		name   string
-		schema string
-		value  any
-	}{
-		{"flat", FlatSchemaJSON, flatValue()},
-		{"nested", NestedSchemaJSON, nestedValue()},
-		{"union", UnionSchemaJSON, unionValue()},
-		{"wide", WideSchemaJSON, wideValue()},
-	} {
-		s := hamba.MustParse(c.schema)
-		b, err := hamba.Marshal(s, c.value)
+	for i := range Cases {
+		c := &Cases[i]
+		b, err := hamba.Marshal(hamba.MustParse(c.SchemaJSON), c.Value)
 		if err != nil {
-			panic("encoding fixture " + c.name + ": " + err.Error())
+			panic("encoding fixture " + c.Name + ": " + err.Error())
 		}
-		Cases = append(Cases, Case{Name: c.name, SchemaJSON: c.schema, Value: c.value, Payload: b})
+		c.Payload = b
 	}
 }
 
 // NewTyped returns a freshly allocated destination of the right concrete type.
 // Decode benchmarks call this every iteration: reusing one destination across
-// b.N is the single biggest reason published Avro benchmarks disagree with
-// production, because a pipeline keeps every value it decodes.
+// b.N hides the result allocation, and a pipeline keeps every value it decodes.
 func (c Case) NewTyped() any {
 	switch c.Name {
 	case "flat":
@@ -209,11 +174,7 @@ type Wide struct {
 // decode, so an end-to-end measurement has to include it.
 func ConfluentFrame(schemaID uint32, payload []byte) []byte {
 	out := make([]byte, 5+len(payload))
-	out[0] = 0
-	out[1] = byte(schemaID >> 24)
-	out[2] = byte(schemaID >> 16)
-	out[3] = byte(schemaID >> 8)
-	out[4] = byte(schemaID)
+	binary.BigEndian.PutUint32(out[1:], schemaID)
 	copy(out[5:], payload)
 	return out
 }

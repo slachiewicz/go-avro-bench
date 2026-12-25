@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"testing"
 
 	hamba "github.com/hamba/avro/v2"
@@ -34,6 +35,24 @@ func stripConfluentHeader(b []byte) (uint32, []byte) {
 	return binary.BigEndian.Uint32(b[1:5]), b[5:]
 }
 
+// benchGoavroSRDecode times one goavro codec mode over the full decode path.
+func benchGoavroSRDecode(b *testing.B, codec *goavro.Codec, framed []byte) {
+	codecs := map[uint32]*goavro.Codec{schemaRegistryID: codec}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		id, payload := stripConfluentHeader(framed)
+		codec := codecs[id]
+		native, _, err := codec.NativeFromBinary(payload)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if _, err := codec.TextualFromNative(nil, native); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 // BenchmarkSRDecode is the full decode path: Confluent-framed binary in, JSON
 // bytes out. goavro and twmb both have a schema-aware textual encoder
 // (TextualFromNative / EncodeJSON) and use it here, TaggedUnions on the twmb
@@ -41,50 +60,19 @@ func stripConfluentHeader(b []byte) (uint32, []byte) {
 // such encoder at all — Marshal/Unmarshal only ever produce binary — so those
 // two fall back to decode-into-`any` plus encoding/json.Marshal because
 // nothing else is available to them, not because this harness chose to
-// simplify.
+// simplify. Every arm looks its codec up once per message.
 func BenchmarkSRDecode(b *testing.B) {
 	for _, c := range Cases {
 		framed := ConfluentFrame(schemaRegistryID, c.Payload)
+		in := newJSONInputs(b, c)
 
 		b.Run(c.Name, func(b *testing.B) {
 			b.Run("goavro-plain", func(b *testing.B) {
-				codec, err := goavro.NewCodec(c.SchemaJSON)
-				if err != nil {
-					b.Fatal(err)
-				}
-				codecs := map[uint32]*goavro.Codec{schemaRegistryID: codec}
-				b.ReportAllocs()
-				b.ResetTimer()
-				for i := 0; i < b.N; i++ {
-					id, payload := stripConfluentHeader(framed)
-					native, _, err := codecs[id].NativeFromBinary(payload)
-					if err != nil {
-						b.Fatal(err)
-					}
-					if _, err := codecs[id].TextualFromNative(nil, native); err != nil {
-						b.Fatal(err)
-					}
-				}
+				benchGoavroSRDecode(b, in.plainCodec, framed)
 			})
 
 			b.Run("goavro-stdjson", func(b *testing.B) {
-				codec, err := goavro.NewCodecForStandardJSONFull(c.SchemaJSON)
-				if err != nil {
-					b.Skipf("NewCodecForStandardJSONFull: %v", err)
-				}
-				codecs := map[uint32]*goavro.Codec{schemaRegistryID: codec}
-				b.ReportAllocs()
-				b.ResetTimer()
-				for i := 0; i < b.N; i++ {
-					id, payload := stripConfluentHeader(framed)
-					native, _, err := codecs[id].NativeFromBinary(payload)
-					if err != nil {
-						b.Fatal(err)
-					}
-					if _, err := codecs[id].TextualFromNative(nil, native); err != nil {
-						b.Fatal(err)
-					}
-				}
+				benchGoavroSRDecode(b, in.stdCodec, framed)
 			})
 
 			b.Run("hamba", func(b *testing.B) {
@@ -125,11 +113,12 @@ func BenchmarkSRDecode(b *testing.B) {
 				b.ResetTimer()
 				for i := 0; i < b.N; i++ {
 					id, payload := stripConfluentHeader(framed)
+					schema := schemas[id]
 					var out any
-					if _, err := schemas[id].Decode(payload, &out); err != nil {
+					if _, err := schema.Decode(payload, &out); err != nil {
 						b.Fatal(err)
 					}
-					if _, err := schemas[id].EncodeJSON(out, twmb.TaggedUnions()); err != nil {
+					if _, err := schema.EncodeJSON(out, twmb.TaggedUnions()); err != nil {
 						b.Fatal(err)
 					}
 				}
@@ -138,88 +127,121 @@ func BenchmarkSRDecode(b *testing.B) {
 	}
 }
 
+// jsonInputs holds one fixture as JSON in both of goavro's dialects, with the
+// codec that wrote each: wrapped unions from NewCodec (the goavro-plain arms),
+// bare values from NewCodecForStandardJSONFull (goavro-stdjson).
+type jsonInputs struct {
+	plainCodec, stdCodec *goavro.Codec
+	wrapped, bare        []byte
+}
+
+func newJSONInputs(tb testing.TB, c Case) jsonInputs {
+	tb.Helper()
+	build := func(newCodec func(string) (*goavro.Codec, error)) (*goavro.Codec, []byte) {
+		codec, err := newCodec(c.SchemaJSON)
+		if err != nil {
+			tb.Fatalf("%s: %v", c.Name, err)
+		}
+		native, _, err := codec.NativeFromBinary(c.Payload)
+		if err != nil {
+			tb.Fatalf("%s: %v", c.Name, err)
+		}
+		text, err := codec.TextualFromNative(nil, native)
+		if err != nil {
+			tb.Fatalf("%s: %v", c.Name, err)
+		}
+		return codec, text
+	}
+	var in jsonInputs
+	in.plainCodec, in.wrapped = build(goavro.NewCodec)
+	in.stdCodec, in.bare = build(goavro.NewCodecForStandardJSONFull)
+	return in
+}
+
+func benchGoavroSREncode(b *testing.B, codec *goavro.Codec, text []byte) {
+	codecs := map[uint32]*goavro.Codec{schemaRegistryID: codec}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		codec := codecs[schemaRegistryID]
+		datum, _, err := codec.NativeFromTextual(text)
+		if err != nil {
+			b.Fatal(err)
+		}
+		bin, err := codec.BinaryFromNative(nil, datum)
+		if err != nil {
+			b.Fatal(err)
+		}
+		_ = ConfluentFrame(schemaRegistryID, bin)
+	}
+}
+
+// benchTwmbSREncode runs twmb over both dialects: bare via json.Unmarshal +
+// Encode, wrapped via DecodeJSON(..., TaggedUnions).
+func benchTwmbSREncode(b *testing.B, c Case, in jsonInputs) {
+	b.Run("twmb-bare", func(b *testing.B) {
+		schemas := map[uint32]*twmb.Schema{schemaRegistryID: twmb.MustParse(c.SchemaJSON)}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			schema := schemas[schemaRegistryID]
+			var v any
+			if err := json.Unmarshal(in.bare, &v); err != nil {
+				b.Fatal(err)
+			}
+			datum, err := schema.Encode(v)
+			if err != nil {
+				b.Fatal(err)
+			}
+			_ = ConfluentFrame(schemaRegistryID, datum)
+		}
+	})
+
+	b.Run("twmb-wrapped", func(b *testing.B) {
+		schemas := map[uint32]*twmb.Schema{schemaRegistryID: twmb.MustParse(c.SchemaJSON)}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			schema := schemas[schemaRegistryID]
+			var v any
+			if err := schema.DecodeJSON(in.wrapped, &v, twmb.TaggedUnions()); err != nil {
+				b.Fatal(err)
+			}
+			datum, err := schema.Encode(v)
+			if err != nil {
+				b.Fatal(err)
+			}
+			_ = ConfluentFrame(schemaRegistryID, datum)
+		}
+	})
+}
+
 // BenchmarkSREncode is the mirror of BenchmarkSRDecode: JSON bytes in,
-// Confluent-framed binary out. The two goavro arms need JSON shaped for their
-// own codec (wrapped unions for NewCodec, bare values for
-// NewCodecForStandardJSONFull), so each builds its own input once, outside the
-// timer, from the same fixture payload. hamba and iskorotkov have no textual
-// codec at all and receive the bare-value form because that's what their
-// generic decode-into-any + encoding/json.Marshal path in BenchmarkSRDecode
-// would hand a pipeline. twmb gets both dialects as separate arms — bare via
-// json.Unmarshal + Encode, wrapped via DecodeJSON(..., TaggedUnions) — so it
-// is compared against goavro-stdjson and goavro-plain on like-for-like input
-// rather than only ever running the dialect that happens to suit it.
+// Confluent-framed binary out. Each goavro arm reads the dialect its own codec
+// writes, and twmb runs both, so it is compared against goavro-stdjson and
+// goavro-plain on like-for-like input. hamba and iskorotkov have no textual
+// codec, and Marshal rejects a float64 for an int, long or float field and a
+// string for bytes, so both skip on every fixture here; a schema of only strings
+// and doubles would run. BenchmarkSREncodeCoerced measures them behind a shim.
 func BenchmarkSREncode(b *testing.B) {
 	for _, c := range Cases {
-		plainCodec, err := goavro.NewCodecForStandardJSONFull(c.SchemaJSON)
-		var plainJSON []byte
-		if err == nil {
-			var native any
-			native, _, err = plainCodec.NativeFromBinary(c.Payload)
-			if err == nil {
-				plainJSON, err = plainCodec.TextualFromNative(nil, native)
-			}
-		}
-		if err != nil {
-			b.Fatalf("%s: building plain JSON input: %v", c.Name, err)
-		}
-
-		wrappedCodec, err := goavro.NewCodec(c.SchemaJSON)
-		if err != nil {
-			b.Fatal(err)
-		}
-		wrappedNative, _, err := wrappedCodec.NativeFromBinary(c.Payload)
-		if err != nil {
-			b.Fatal(err)
-		}
-		wrappedJSON, err := wrappedCodec.TextualFromNative(nil, wrappedNative)
-		if err != nil {
+		in := newJSONInputs(b, c)
+		var probe any
+		if err := json.Unmarshal(in.bare, &probe); err != nil {
 			b.Fatal(err)
 		}
 
 		b.Run(c.Name, func(b *testing.B) {
 			b.Run("goavro-plain", func(b *testing.B) {
-				codecs := map[uint32]*goavro.Codec{schemaRegistryID: wrappedCodec}
-				b.ReportAllocs()
-				b.ResetTimer()
-				for i := 0; i < b.N; i++ {
-					codec := codecs[schemaRegistryID]
-					datum, _, err := codec.NativeFromTextual(wrappedJSON)
-					if err != nil {
-						b.Fatal(err)
-					}
-					bin, err := codec.BinaryFromNative(nil, datum)
-					if err != nil {
-						b.Fatal(err)
-					}
-					_ = ConfluentFrame(schemaRegistryID, bin)
-				}
+				benchGoavroSREncode(b, in.plainCodec, in.wrapped)
 			})
 
 			b.Run("goavro-stdjson", func(b *testing.B) {
-				codecs := map[uint32]*goavro.Codec{schemaRegistryID: plainCodec}
-				b.ReportAllocs()
-				b.ResetTimer()
-				for i := 0; i < b.N; i++ {
-					codec := codecs[schemaRegistryID]
-					datum, _, err := codec.NativeFromTextual(plainJSON)
-					if err != nil {
-						b.Fatal(err)
-					}
-					bin, err := codec.BinaryFromNative(nil, datum)
-					if err != nil {
-						b.Fatal(err)
-					}
-					_ = ConfluentFrame(schemaRegistryID, bin)
-				}
+				benchGoavroSREncode(b, in.stdCodec, in.bare)
 			})
 
 			b.Run("hamba", func(b *testing.B) {
 				schemas := map[uint32]hamba.Schema{schemaRegistryID: hamba.MustParse(c.SchemaJSON)}
-				var probe any
-				if err := json.Unmarshal(plainJSON, &probe); err != nil {
-					b.Fatal(err)
-				}
 				if _, err := hamba.Marshal(schemas[schemaRegistryID], probe); err != nil {
 					b.Skipf("hamba.Marshal on json.Unmarshal(any) input: %v", err)
 				}
@@ -227,7 +249,7 @@ func BenchmarkSREncode(b *testing.B) {
 				b.ResetTimer()
 				for i := 0; i < b.N; i++ {
 					var v any
-					if err := json.Unmarshal(plainJSON, &v); err != nil {
+					if err := json.Unmarshal(in.bare, &v); err != nil {
 						b.Fatal(err)
 					}
 					datum, err := hamba.Marshal(schemas[schemaRegistryID], v)
@@ -240,10 +262,6 @@ func BenchmarkSREncode(b *testing.B) {
 
 			b.Run("iskorotkov", func(b *testing.B) {
 				schemas := map[uint32]isko.Schema{schemaRegistryID: isko.MustParse(c.SchemaJSON)}
-				var probe any
-				if err := json.Unmarshal(plainJSON, &probe); err != nil {
-					b.Fatal(err)
-				}
 				if _, err := isko.Marshal(schemas[schemaRegistryID], probe); err != nil {
 					b.Skipf("isko.Marshal on json.Unmarshal(any) input: %v", err)
 				}
@@ -251,7 +269,7 @@ func BenchmarkSREncode(b *testing.B) {
 				b.ResetTimer()
 				for i := 0; i < b.N; i++ {
 					var v any
-					if err := json.Unmarshal(plainJSON, &v); err != nil {
+					if err := json.Unmarshal(in.bare, &v); err != nil {
 						b.Fatal(err)
 					}
 					datum, err := isko.Marshal(schemas[schemaRegistryID], v)
@@ -262,56 +280,23 @@ func BenchmarkSREncode(b *testing.B) {
 				}
 			})
 
-			b.Run("twmb-bare", func(b *testing.B) {
-				schemas := map[uint32]*twmb.Schema{schemaRegistryID: twmb.MustParse(c.SchemaJSON)}
-				b.ReportAllocs()
-				b.ResetTimer()
-				for i := 0; i < b.N; i++ {
-					var v any
-					if err := json.Unmarshal(plainJSON, &v); err != nil {
-						b.Fatal(err)
-					}
-					datum, err := schemas[schemaRegistryID].Encode(v)
-					if err != nil {
-						b.Fatal(err)
-					}
-					_ = ConfluentFrame(schemaRegistryID, datum)
-				}
-			})
-
-			// twmb-wrapped is the like-for-like pairing against goavro-plain:
-			// both parse the wrapped-union dialect, so this is the arm that
-			// answers "if a Bloblang mapping targets the NewCodec convention,
-			// what does twmb cost instead" rather than comparing across dialects.
-			b.Run("twmb-wrapped", func(b *testing.B) {
-				schemas := map[uint32]*twmb.Schema{schemaRegistryID: twmb.MustParse(c.SchemaJSON)}
-				b.ReportAllocs()
-				b.ResetTimer()
-				for i := 0; i < b.N; i++ {
-					var v any
-					if err := schemas[schemaRegistryID].DecodeJSON(wrappedJSON, &v, twmb.TaggedUnions()); err != nil {
-						b.Fatal(err)
-					}
-					datum, err := schemas[schemaRegistryID].Encode(v)
-					if err != nil {
-						b.Fatal(err)
-					}
-					_ = ConfluentFrame(schemaRegistryID, datum)
-				}
-			})
+			benchTwmbSREncode(b, c, in)
 		})
 	}
 }
 
-// coerceHamba adapts v — the `any` tree json.Unmarshal produces — to the Go
-// types hamba's Marshal requires: every JSON number arrives as float64
-// regardless of the schema's declared width, and there is no bare-scalar
-// convention for a union or enum value. This is a minimal stand-in for the
-// shim redpanda-data/connect's normalize_for_avro_schema.go used to provide;
-// it does not attempt logical types, and it trusts the schema rather than
-// re-deriving it, which a production normaliser handling arbitrary input
-// could not do.
-func coerceHamba(s hamba.Schema, v any) (any, error) {
+// coerceJSON adapts v — the `any` tree json.Unmarshal produces — to the Go
+// types hamba's and iskorotkov's Marshal require: every JSON number arrives as
+// float64 regardless of the schema's declared width, and bytes arrive as a
+// string. This is a minimal stand-in for the shim redpanda-data/connect's
+// normalize_for_avro_schema.go used to provide; it does not attempt logical
+// types, and it trusts the schema rather than re-deriving it, which a production
+// normaliser handling arbitrary input could not do.
+//
+// It walks a hamba schema for both libraries. The fork's schema types are
+// distinct Go types with the same accessors, so its own walker would be a
+// line-for-line copy doing the same work.
+func coerceJSON(s hamba.Schema, v any) (any, error) {
 	switch t := s.(type) {
 	case *hamba.RecordSchema:
 		m, ok := v.(map[string]any)
@@ -320,7 +305,7 @@ func coerceHamba(s hamba.Schema, v any) (any, error) {
 		}
 		out := make(map[string]any, len(m))
 		for _, f := range t.Fields() {
-			cv, err := coerceHamba(f.Type(), m[f.Name()])
+			cv, err := coerceJSON(f.Type(), m[f.Name()])
 			if err != nil {
 				return nil, fmt.Errorf("%s.%s: %w", t.FullName(), f.Name(), err)
 			}
@@ -335,22 +320,19 @@ func coerceHamba(s hamba.Schema, v any) (any, error) {
 			if branch.Type() == hamba.Null {
 				continue
 			}
-			if cv, err := coerceHamba(branch, v); err == nil {
+			if cv, err := coerceJSON(branch, v); err == nil {
 				return cv, nil
 			}
 		}
 		return nil, fmt.Errorf("union %v: no branch accepts %T", t.Types(), v)
 	case *hamba.ArraySchema:
-		if v == nil {
-			return nil, nil
-		}
 		a, ok := v.([]any)
 		if !ok {
 			return nil, fmt.Errorf("array: got %T", v)
 		}
 		out := make([]any, len(a))
 		for i, e := range a {
-			cv, err := coerceHamba(t.Items(), e)
+			cv, err := coerceJSON(t.Items(), e)
 			if err != nil {
 				return nil, err
 			}
@@ -358,16 +340,13 @@ func coerceHamba(s hamba.Schema, v any) (any, error) {
 		}
 		return out, nil
 	case *hamba.MapSchema:
-		if v == nil {
-			return nil, nil
-		}
 		m, ok := v.(map[string]any)
 		if !ok {
 			return nil, fmt.Errorf("map: got %T", v)
 		}
 		out := make(map[string]any, len(m))
 		for k, e := range m {
-			cv, err := coerceHamba(t.Values(), e)
+			cv, err := coerceJSON(t.Values(), e)
 			if err != nil {
 				return nil, err
 			}
@@ -375,231 +354,140 @@ func coerceHamba(s hamba.Schema, v any) (any, error) {
 		}
 		return out, nil
 	case *hamba.EnumSchema:
-		str, ok := v.(string)
-		if !ok {
+		if _, ok := v.(string); !ok {
 			return nil, fmt.Errorf("enum %s: got %T", t.FullName(), v)
 		}
-		return str, nil
+		return v, nil
 	case *hamba.PrimitiveSchema:
-		switch t.Type() {
-		case hamba.Int:
+		switch typ := t.Type(); typ {
+		case hamba.Int, hamba.Long, hamba.Float, hamba.Double:
 			f, ok := v.(float64)
 			if !ok {
-				return nil, fmt.Errorf("int: got %T", v)
+				return nil, fmt.Errorf("%s: got %T", typ, v)
 			}
-			return int32(f), nil
-		case hamba.Long:
-			f, ok := v.(float64)
-			if !ok {
-				return nil, fmt.Errorf("long: got %T", v)
-			}
-			return int64(f), nil
-		case hamba.Float:
-			f, ok := v.(float64)
-			if !ok {
-				return nil, fmt.Errorf("float: got %T", v)
-			}
-			return float32(f), nil
-		case hamba.Double:
-			f, ok := v.(float64)
-			if !ok {
-				return nil, fmt.Errorf("double: got %T", v)
+			switch typ {
+			case hamba.Int:
+				return int32(f), nil
+			case hamba.Long:
+				return int64(f), nil
+			case hamba.Float:
+				return float32(f), nil
 			}
 			return f, nil
 		case hamba.Bytes:
-			// The fixture's JSON input comes from goavro's TextualFromNative,
-			// which renders bytes as a raw (non-base64) string. A producer that
-			// base64-encodes bytes through generic JSON would need a different
-			// rule here — one more reason this is a probe, not a normaliser.
+			// goavro's TextualFromNative renders each byte as the code point of
+			// the same value. A producer that base64-encodes bytes would need a
+			// different rule.
 			str, ok := v.(string)
 			if !ok {
 				return nil, fmt.Errorf("bytes: got %T", v)
 			}
-			return []byte(str), nil
-		default:
-			return v, nil
+			out := make([]byte, 0, len(str))
+			for _, r := range str {
+				if r > 0xff {
+					return nil, fmt.Errorf("bytes: code point %U out of range", r)
+				}
+				out = append(out, byte(r))
+			}
+			return out, nil
 		}
-	default:
-		return v, nil
+	}
+	return v, nil
+}
+
+func TestCoerceJSONBytes(t *testing.T) {
+	schema := hamba.MustParse(`"bytes"`)
+	got, err := coerceJSON(schema, "\u00ffA\u0080")
+	if want := []byte{0xff, 'A', 0x80}; err != nil || !reflect.DeepEqual(got, want) {
+		t.Errorf("got %x, %v; want %x", got, err, want)
+	}
+	if _, err := coerceJSON(schema, "\u0100"); err == nil {
+		t.Error("a code point over 0xff is not a byte and must be rejected")
 	}
 }
 
-// coerceIsko is coerceHamba against iskorotkov/avro/v2's schema types. hamba
-// and its fork expose identical shapes but are separate named types in
-// separate packages, so nothing here can be shared without an adapter layer —
-// itself part of the cost a hamba/iskorotkov migration would carry.
-func coerceIsko(s isko.Schema, v any) (any, error) {
-	switch t := s.(type) {
-	case *isko.RecordSchema:
-		m, ok := v.(map[string]any)
-		if !ok {
-			return nil, fmt.Errorf("record %s: got %T", t.FullName(), v)
+// TestEncodeFromJSON checks that every JSON-to-binary path the SREncode families
+// time produces bytes that decode back to the fixture value.
+func TestEncodeFromJSON(t *testing.T) {
+	for _, c := range Cases {
+		in := newJSONInputs(t, c)
+		var bare any
+		if err := json.Unmarshal(in.bare, &bare); err != nil {
+			t.Fatal(err)
 		}
-		out := make(map[string]any, len(m))
-		for _, f := range t.Fields() {
-			cv, err := coerceIsko(f.Type(), m[f.Name()])
-			if err != nil {
-				return nil, fmt.Errorf("%s.%s: %w", t.FullName(), f.Name(), err)
-			}
-			out[f.Name()] = cv
+		coerced, err := coerceJSON(hamba.MustParse(c.SchemaJSON), bare)
+		if err != nil {
+			t.Fatalf("%s: coerceJSON: %v", c.Name, err)
 		}
-		return out, nil
-	case *isko.UnionSchema:
-		if v == nil {
-			return nil, nil
-		}
-		for _, branch := range t.Types() {
-			if branch.Type() == isko.Null {
-				continue
-			}
-			if cv, err := coerceIsko(branch, v); err == nil {
-				return cv, nil
-			}
-		}
-		return nil, fmt.Errorf("union %v: no branch accepts %T", t.Types(), v)
-	case *isko.ArraySchema:
-		if v == nil {
-			return nil, nil
-		}
-		a, ok := v.([]any)
-		if !ok {
-			return nil, fmt.Errorf("array: got %T", v)
-		}
-		out := make([]any, len(a))
-		for i, e := range a {
-			cv, err := coerceIsko(t.Items(), e)
+		schema := twmb.MustParse(c.SchemaJSON)
+		goavroEncode := func(codec *goavro.Codec, text []byte) ([]byte, error) {
+			datum, _, err := codec.NativeFromTextual(text)
 			if err != nil {
 				return nil, err
 			}
-			out[i] = cv
+			return codec.BinaryFromNative(nil, datum)
 		}
-		return out, nil
-	case *isko.MapSchema:
-		if v == nil {
-			return nil, nil
+
+		for _, p := range []struct {
+			name   string
+			encode func() ([]byte, error)
+		}{
+			{"goavro-plain", func() ([]byte, error) { return goavroEncode(in.plainCodec, in.wrapped) }},
+			{"goavro-stdjson", func() ([]byte, error) { return goavroEncode(in.stdCodec, in.bare) }},
+			{"hamba-coerced", func() ([]byte, error) { return hamba.Marshal(hamba.MustParse(c.SchemaJSON), coerced) }},
+			{"iskorotkov-coerced", func() ([]byte, error) { return isko.Marshal(isko.MustParse(c.SchemaJSON), coerced) }},
+			{"twmb-bare", func() ([]byte, error) { return schema.Encode(bare) }},
+			{"twmb-wrapped", func() ([]byte, error) {
+				var v any
+				if err := schema.DecodeJSON(in.wrapped, &v, twmb.TaggedUnions()); err != nil {
+					return nil, err
+				}
+				return schema.Encode(v)
+			}},
+		} {
+			t.Run(c.Name+"/"+p.name, func(t *testing.T) {
+				b, err := p.encode()
+				if err != nil {
+					t.Fatal(err)
+				}
+				got := c.NewTyped()
+				if _, err := schema.Decode(b, got); err != nil {
+					t.Fatal(err)
+				}
+				if !reflect.DeepEqual(got, c.Value) {
+					t.Errorf("got %+v\nwant %+v", got, c.Value)
+				}
+			})
 		}
-		m, ok := v.(map[string]any)
-		if !ok {
-			return nil, fmt.Errorf("map: got %T", v)
-		}
-		out := make(map[string]any, len(m))
-		for k, e := range m {
-			cv, err := coerceIsko(t.Values(), e)
-			if err != nil {
-				return nil, err
-			}
-			out[k] = cv
-		}
-		return out, nil
-	case *isko.EnumSchema:
-		str, ok := v.(string)
-		if !ok {
-			return nil, fmt.Errorf("enum %s: got %T", t.FullName(), v)
-		}
-		return str, nil
-	case *isko.PrimitiveSchema:
-		switch t.Type() {
-		case isko.Int:
-			f, ok := v.(float64)
-			if !ok {
-				return nil, fmt.Errorf("int: got %T", v)
-			}
-			return int32(f), nil
-		case isko.Long:
-			f, ok := v.(float64)
-			if !ok {
-				return nil, fmt.Errorf("long: got %T", v)
-			}
-			return int64(f), nil
-		case isko.Float:
-			f, ok := v.(float64)
-			if !ok {
-				return nil, fmt.Errorf("float: got %T", v)
-			}
-			return float32(f), nil
-		case isko.Double:
-			f, ok := v.(float64)
-			if !ok {
-				return nil, fmt.Errorf("double: got %T", v)
-			}
-			return f, nil
-		case isko.Bytes:
-			str, ok := v.(string)
-			if !ok {
-				return nil, fmt.Errorf("bytes: got %T", v)
-			}
-			return []byte(str), nil
-		default:
-			return v, nil
-		}
-	default:
-		return v, nil
 	}
 }
 
 // BenchmarkSREncodeCoerced is BenchmarkSREncode's hamba/iskorotkov arms with
-// coerceHamba/coerceIsko run inside the timed loop instead of skipping, plus
-// twmb unchanged as a control (both dialects, as in BenchmarkSREncode): twmb
-// needs no shim, so its arms show what the shim costs relative to a codec
-// that was never going to pay it. Comparing this against BenchmarkSREncode's
-// twmb numbers quantifies the shim itself; comparing hamba/iskorotkov here
-// against twmb-bare/twmb-wrapped here answers the migration question
-// directly.
+// coerceJSON run inside the timed loop instead of skipping, plus twmb unchanged
+// as a control (both dialects, as in BenchmarkSREncode): twmb needs no shim.
+// Comparing hamba/iskorotkov against twmb-bare here answers the migration
+// question; the gap is the shim plus the difference between the encoders, not
+// the shim alone.
 func BenchmarkSREncodeCoerced(b *testing.B) {
 	for _, c := range Cases {
-		plainCodec, err := goavro.NewCodecForStandardJSONFull(c.SchemaJSON)
-		if err != nil {
-			b.Fatalf("%s: NewCodecForStandardJSONFull: %v", c.Name, err)
-		}
-		native, _, err := plainCodec.NativeFromBinary(c.Payload)
-		if err != nil {
-			b.Fatal(err)
-		}
-		plainJSON, err := plainCodec.TextualFromNative(nil, native)
-		if err != nil {
-			b.Fatal(err)
-		}
-
-		wrappedCodec, err := goavro.NewCodec(c.SchemaJSON)
-		if err != nil {
-			b.Fatal(err)
-		}
-		wrappedNative, _, err := wrappedCodec.NativeFromBinary(c.Payload)
-		if err != nil {
-			b.Fatal(err)
-		}
-		wrappedJSON, err := wrappedCodec.TextualFromNative(nil, wrappedNative)
-		if err != nil {
-			b.Fatal(err)
-		}
+		in := newJSONInputs(b, c)
 
 		b.Run(c.Name, func(b *testing.B) {
 			b.Run("hamba", func(b *testing.B) {
-				schema := hamba.MustParse(c.SchemaJSON)
-				schemas := map[uint32]hamba.Schema{schemaRegistryID: schema}
-				var probe any
-				if err := json.Unmarshal(plainJSON, &probe); err != nil {
-					b.Fatal(err)
-				}
-				coerced, err := coerceHamba(schemas[schemaRegistryID], probe)
-				if err != nil {
-					b.Skipf("coerceHamba could not rescue %s: %v", c.Name, err)
-				}
-				if _, err := hamba.Marshal(schemas[schemaRegistryID], coerced); err != nil {
-					b.Skipf("hamba.Marshal after coercion: %v", err)
-				}
+				schemas := map[uint32]hamba.Schema{schemaRegistryID: hamba.MustParse(c.SchemaJSON)}
 				b.ReportAllocs()
 				b.ResetTimer()
 				for i := 0; i < b.N; i++ {
+					schema := schemas[schemaRegistryID]
 					var v any
-					if err := json.Unmarshal(plainJSON, &v); err != nil {
+					if err := json.Unmarshal(in.bare, &v); err != nil {
 						b.Fatal(err)
 					}
-					cv, err := coerceHamba(schemas[schemaRegistryID], v)
+					cv, err := coerceJSON(schema, v)
 					if err != nil {
 						b.Fatal(err)
 					}
-					datum, err := hamba.Marshal(schemas[schemaRegistryID], cv)
+					datum, err := hamba.Marshal(schema, cv)
 					if err != nil {
 						b.Fatal(err)
 					}
@@ -608,31 +496,21 @@ func BenchmarkSREncodeCoerced(b *testing.B) {
 			})
 
 			b.Run("iskorotkov", func(b *testing.B) {
-				schema := isko.MustParse(c.SchemaJSON)
-				schemas := map[uint32]isko.Schema{schemaRegistryID: schema}
-				var probe any
-				if err := json.Unmarshal(plainJSON, &probe); err != nil {
-					b.Fatal(err)
-				}
-				coerced, err := coerceIsko(schemas[schemaRegistryID], probe)
-				if err != nil {
-					b.Skipf("coerceIsko could not rescue %s: %v", c.Name, err)
-				}
-				if _, err := isko.Marshal(schemas[schemaRegistryID], coerced); err != nil {
-					b.Skipf("isko.Marshal after coercion: %v", err)
-				}
+				walked := hamba.MustParse(c.SchemaJSON)
+				schemas := map[uint32]isko.Schema{schemaRegistryID: isko.MustParse(c.SchemaJSON)}
 				b.ReportAllocs()
 				b.ResetTimer()
 				for i := 0; i < b.N; i++ {
+					schema := schemas[schemaRegistryID]
 					var v any
-					if err := json.Unmarshal(plainJSON, &v); err != nil {
+					if err := json.Unmarshal(in.bare, &v); err != nil {
 						b.Fatal(err)
 					}
-					cv, err := coerceIsko(schemas[schemaRegistryID], v)
+					cv, err := coerceJSON(walked, v)
 					if err != nil {
 						b.Fatal(err)
 					}
-					datum, err := isko.Marshal(schemas[schemaRegistryID], cv)
+					datum, err := isko.Marshal(schema, cv)
 					if err != nil {
 						b.Fatal(err)
 					}
@@ -640,39 +518,7 @@ func BenchmarkSREncodeCoerced(b *testing.B) {
 				}
 			})
 
-			b.Run("twmb-bare", func(b *testing.B) {
-				schemas := map[uint32]*twmb.Schema{schemaRegistryID: twmb.MustParse(c.SchemaJSON)}
-				b.ReportAllocs()
-				b.ResetTimer()
-				for i := 0; i < b.N; i++ {
-					var v any
-					if err := json.Unmarshal(plainJSON, &v); err != nil {
-						b.Fatal(err)
-					}
-					datum, err := schemas[schemaRegistryID].Encode(v)
-					if err != nil {
-						b.Fatal(err)
-					}
-					_ = ConfluentFrame(schemaRegistryID, datum)
-				}
-			})
-
-			b.Run("twmb-wrapped", func(b *testing.B) {
-				schemas := map[uint32]*twmb.Schema{schemaRegistryID: twmb.MustParse(c.SchemaJSON)}
-				b.ReportAllocs()
-				b.ResetTimer()
-				for i := 0; i < b.N; i++ {
-					var v any
-					if err := schemas[schemaRegistryID].DecodeJSON(wrappedJSON, &v, twmb.TaggedUnions()); err != nil {
-						b.Fatal(err)
-					}
-					datum, err := schemas[schemaRegistryID].Encode(v)
-					if err != nil {
-						b.Fatal(err)
-					}
-					_ = ConfluentFrame(schemaRegistryID, datum)
-				}
-			})
+			benchTwmbSREncode(b, c, in)
 		})
 	}
 }
@@ -682,70 +528,41 @@ func BenchmarkSREncodeCoerced(b *testing.B) {
 // for both codec modes.
 func BenchmarkDecodeStage(b *testing.B) {
 	for _, c := range Cases {
+		in := newJSONInputs(b, c)
+
 		b.Run(c.Name, func(b *testing.B) {
-			b.Run("goavro-plain-native", func(b *testing.B) {
-				codec, err := goavro.NewCodec(c.SchemaJSON)
-				if err != nil {
-					b.Fatal(err)
-				}
-				b.ReportAllocs()
-				b.ResetTimer()
-				for i := 0; i < b.N; i++ {
-					if _, _, err := codec.NativeFromBinary(c.Payload); err != nil {
-						b.Fatal(err)
+			for _, mode := range []struct {
+				name  string
+				codec *goavro.Codec
+			}{
+				{"goavro-plain", in.plainCodec},
+				{"goavro-stdjson", in.stdCodec},
+			} {
+				codec := mode.codec
+				b.Run(mode.name+"-native", func(b *testing.B) {
+					b.ReportAllocs()
+					b.ResetTimer()
+					for i := 0; i < b.N; i++ {
+						if _, _, err := codec.NativeFromBinary(c.Payload); err != nil {
+							b.Fatal(err)
+						}
 					}
-				}
-			})
+				})
 
-			b.Run("goavro-plain-textual", func(b *testing.B) {
-				codec, err := goavro.NewCodec(c.SchemaJSON)
-				if err != nil {
-					b.Fatal(err)
-				}
-				native, _, err := codec.NativeFromBinary(c.Payload)
-				if err != nil {
-					b.Fatal(err)
-				}
-				b.ReportAllocs()
-				b.ResetTimer()
-				for i := 0; i < b.N; i++ {
-					if _, err := codec.TextualFromNative(nil, native); err != nil {
+				b.Run(mode.name+"-textual", func(b *testing.B) {
+					native, _, err := codec.NativeFromBinary(c.Payload)
+					if err != nil {
 						b.Fatal(err)
 					}
-				}
-			})
-
-			b.Run("goavro-stdjson-native", func(b *testing.B) {
-				codec, err := goavro.NewCodecForStandardJSONFull(c.SchemaJSON)
-				if err != nil {
-					b.Skipf("NewCodecForStandardJSONFull: %v", err)
-				}
-				b.ReportAllocs()
-				b.ResetTimer()
-				for i := 0; i < b.N; i++ {
-					if _, _, err := codec.NativeFromBinary(c.Payload); err != nil {
-						b.Fatal(err)
+					b.ReportAllocs()
+					b.ResetTimer()
+					for i := 0; i < b.N; i++ {
+						if _, err := codec.TextualFromNative(nil, native); err != nil {
+							b.Fatal(err)
+						}
 					}
-				}
-			})
-
-			b.Run("goavro-stdjson-textual", func(b *testing.B) {
-				codec, err := goavro.NewCodecForStandardJSONFull(c.SchemaJSON)
-				if err != nil {
-					b.Skipf("NewCodecForStandardJSONFull: %v", err)
-				}
-				native, _, err := codec.NativeFromBinary(c.Payload)
-				if err != nil {
-					b.Fatal(err)
-				}
-				b.ReportAllocs()
-				b.ResetTimer()
-				for i := 0; i < b.N; i++ {
-					if _, err := codec.TextualFromNative(nil, native); err != nil {
-						b.Fatal(err)
-					}
-				}
-			})
+				})
+			}
 		})
 	}
 }

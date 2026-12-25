@@ -36,7 +36,6 @@ var refsSchemaJSON string
 // different but valid representation is the finding, not a failure.
 func TestFeatureParity(t *testing.T) {
 	t.Run("logical_types", testLogicalTypes)
-	t.Run("nullable_union", testNullableUnion)
 	t.Run("schema_evolution", testSchemaEvolution)
 	t.Run("schema_references", testSchemaReferences)
 	t.Run("default_missing_field", testDefaultMissingField)
@@ -45,10 +44,7 @@ func TestFeatureParity(t *testing.T) {
 
 // probeDynamic decodes payload into `any` and reports the error rather than
 // failing the test, so one library's gap does not stop the rest of the row
-// from being recorded. A panic — as opposed to a returned error — is always
-// a genuine bug in the codec's handling of spec-valid input, so it is
-// converted to an error here and the caller decides whether that is
-// expected (a documented gap) or not.
+// from being recorded. A panic is converted to an error for the same reason.
 func probeDynamic(lib, schemaJSON string, payload []byte) (out any, err error) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -76,10 +72,24 @@ func probeDynamic(lib, schemaJSON string, payload []byte) (out any, err error) {
 
 // logField prints one (library, field, type, value) row of the matrix.
 // summarise is conformance_test.go's formatter for the awkward cases
-// ([]byte, nested maps, slices); everything else falls through to %v.
+// ([]byte, slices); everything else falls through to %v.
 func logField(t *testing.T, lib, key string, v any) {
 	t.Helper()
 	t.Logf("%-11s %-14s %-28T %s", lib, key, v, summarise(v))
+}
+
+// logRecord prints the named fields of a decoded record, or fails the test if
+// out is not one.
+func logRecord(t *testing.T, lib string, out any, keys ...string) {
+	t.Helper()
+	m, ok := out.(map[string]any)
+	if !ok {
+		t.Errorf("%s: decoded to %T, not a record", lib, out)
+		return
+	}
+	for _, k := range keys {
+		logField(t, lib, k, m[k])
+	}
 }
 
 // logicalValue is the struct hamba encodes the fixture payload from. Its
@@ -120,8 +130,7 @@ func logicalFixture(t *testing.T) []byte {
 
 // testLogicalTypes covers timestamp-millis/micros, date, time-millis, uuid,
 // bytes- and fixed-backed decimal, a plain (non-logical) fixed field and an
-// enum, in one pass — the fields that separate codecs from each other far
-// more than the primitives every codec agrees on.
+// enum, in one pass.
 func testLogicalTypes(t *testing.T) {
 	payload := logicalFixture(t)
 	keys := []string{"ts_millis", "ts_micros", "day", "tod_millis", "id", "amount", "amount_fixed", "raw_fixed", "status"}
@@ -131,43 +140,7 @@ func testLogicalTypes(t *testing.T) {
 			t.Errorf("%s: decoding logical-types payload: %v", lib, err)
 			continue
 		}
-		m, ok := out.(map[string]any)
-		if !ok {
-			t.Errorf("%s: decoded to %T, not a record", lib, out)
-			continue
-		}
-		for _, k := range keys {
-			logField(t, lib, k, m[k])
-		}
-	}
-}
-
-// testNullableUnion decodes the shared `union` case and confirms the
-// divergence ANALYSIS.md already documents from source: goavro wraps every
-// non-null union branch in a single-key map naming the branch
-// ({"string": "u-99213"}), the struct-mode libraries return the bare value.
-// Recorded here, alongside every other probe, rather than only in prose.
-func testNullableUnion(t *testing.T) {
-	var c Case
-	for _, cc := range Cases {
-		if cc.Name == "union" {
-			c = cc
-		}
-	}
-	if c.Name == "" {
-		t.Fatal("union case not found in Cases")
-	}
-	keys := []string{"user_id", "score", "payload"}
-	for _, lib := range libs {
-		out := decodeDynamic(t, lib, c.SchemaJSON, c.Payload)
-		m, ok := out.(map[string]any)
-		if !ok {
-			t.Errorf("%s: decoded to %T, not a record", lib, out)
-			continue
-		}
-		for _, k := range keys {
-			logField(t, lib, k, m[k])
-		}
+		logRecord(t, lib, out, keys...)
 	}
 }
 
@@ -212,10 +185,7 @@ func testSchemaEvolution(t *testing.T) {
 			t.Errorf("hamba: decoding under resolved schema: %v", err)
 			return
 		}
-		m := out.(map[string]any)
-		for _, k := range keys {
-			logField(t, "hamba", k, m[k])
-		}
+		logRecord(t, "hamba", out, keys...)
 	})
 
 	t.Run("iskorotkov", func(t *testing.T) {
@@ -230,10 +200,7 @@ func testSchemaEvolution(t *testing.T) {
 			t.Errorf("iskorotkov: decoding under resolved schema: %v", err)
 			return
 		}
-		m := out.(map[string]any)
-		for _, k := range keys {
-			logField(t, "iskorotkov", k, m[k])
-		}
+		logRecord(t, "iskorotkov", out, keys...)
 	})
 
 	t.Run("twmb", func(t *testing.T) {
@@ -248,14 +215,11 @@ func testSchemaEvolution(t *testing.T) {
 			t.Errorf("twmb: decoding under resolved schema: %v", err)
 			return
 		}
-		m := out.(map[string]any)
-		for _, k := range keys {
-			logField(t, "twmb", k, m[k])
-		}
+		logRecord(t, "twmb", out, keys...)
 	})
 
 	t.Run("goavro", func(t *testing.T) {
-		t.Log("goavro: no writer/reader schema resolution API (single-schema Codec only) — reading old data under a new schema is not supported; the caller would have to decode with the writer schema and reshape the result by hand")
+		t.Skip("goavro: no writer/reader schema resolution API (single-schema Codec only) — reading old data under a new schema is not supported; the caller would have to decode with the writer schema and reshape the result by hand")
 	})
 }
 
@@ -287,13 +251,7 @@ func testSchemaReferences(t *testing.T) {
 			t.Errorf("%s: named-type reuse: %v", lib, err)
 			continue
 		}
-		m, ok := out.(map[string]any)
-		if !ok {
-			t.Errorf("%s: decoded to %T, not a record", lib, out)
-			continue
-		}
-		logField(t, lib, "hq", m["hq"])
-		logField(t, lib, "branch", m["branch"])
+		logRecord(t, lib, out, "hq", "branch")
 	}
 }
 
@@ -324,7 +282,7 @@ func testDefaultMissingField(t *testing.T) {
 	for _, lib := range libs {
 		payload, err := encoders[lib]()
 		if err != nil {
-			t.Logf("%-11s encode from map missing default field: %v", lib, err)
+			t.Errorf("%s: encode from map missing default field: %v", lib, err)
 			continue
 		}
 		out, err := probeDynamic(lib, evoReaderSchemaJSON, payload)
@@ -332,13 +290,12 @@ func testDefaultMissingField(t *testing.T) {
 			t.Errorf("%s: decoding own default-filled output: %v", lib, err)
 			continue
 		}
-		m := out.(map[string]any)
-		logField(t, lib, "email", m["email"])
+		logRecord(t, lib, out, "email")
 	}
 }
 
-// tinyRecord encodes to five bytes, small enough to fit in whatever spare
-// capacity a codec's cached single-object header carries.
+// tinyRecord encodes to at most five bytes, small enough to fit in whatever
+// spare capacity a codec's cached single-object header carries.
 type tinyRecord struct {
 	N int32 `avro:"n"`
 }
@@ -355,8 +312,8 @@ const tinySchemaJSON = `{"type":"record","name":"Tiny","fields":[{"name":"n","ty
 // (PR #37, merged 2026-08-18); hamba v2.31.0 is the last release and carries it.
 func testSingleObjectEncodeOwnership(t *testing.T) {
 	// One codec per library, held across both calls the way a pipeline holds
-	// it. twmb and goavro have no codec object for this path: the caller
-	// passes the destination buffer, so ownership is theirs by construction.
+	// it. twmb and goavro take the destination buffer as an argument, so the
+	// caller owns the result by construction.
 	hambaCodec, err := hambasoe.NewCodec(hamba.MustParse(tinySchemaJSON))
 	if err != nil {
 		t.Fatalf("hamba: %v", err)

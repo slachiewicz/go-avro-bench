@@ -1,6 +1,7 @@
 package avrobench
 
 import (
+	"reflect"
 	"testing"
 
 	hamba "github.com/hamba/avro/v2"
@@ -11,199 +12,148 @@ import (
 	twmb "github.com/twmb/avro"
 )
 
+const (
+	hambaNoTextual = "hamba/avro v2.31.0 has no Avro JSON (textual) encoding: Marshal/Unmarshal only produce binary"
+	iskoNoTextual  = "iskorotkov/avro is a hamba fork and carries the same gap: no Avro JSON (textual) encoding"
+)
+
+// codecSet is one schema compiled by every library, plus the fixture as each
+// library's own dynamic decode returns it — none of them promises to accept
+// another library's native shape on encode.
+type codecSet struct {
+	hamba  hamba.Schema
+	isko   isko.Schema
+	twmb   *twmb.Schema
+	goavro *goavro.Codec
+
+	hambaNative, iskoNative, twmbNative, goavroNative any
+}
+
+func newCodecSet(tb testing.TB, c Case) codecSet {
+	tb.Helper()
+	cs := codecSet{
+		hamba: hamba.MustParse(c.SchemaJSON),
+		isko:  isko.MustParse(c.SchemaJSON),
+		twmb:  twmb.MustParse(c.SchemaJSON),
+	}
+	var err error
+	if cs.goavro, err = goavro.NewCodec(c.SchemaJSON); err != nil {
+		tb.Fatal(err)
+	}
+	if err := hamba.Unmarshal(cs.hamba, c.Payload, &cs.hambaNative); err != nil {
+		tb.Fatal(err)
+	}
+	if err := isko.Unmarshal(cs.isko, c.Payload, &cs.iskoNative); err != nil {
+		tb.Fatal(err)
+	}
+	if _, err := cs.twmb.Decode(c.Payload, &cs.twmbNative); err != nil {
+		tb.Fatal(err)
+	}
+	if cs.goavroNative, _, err = cs.goavro.NativeFromBinary(c.Payload); err != nil {
+		tb.Fatal(err)
+	}
+	return cs
+}
+
+// textual returns the fixture in Avro's JSON encoding. TaggedUnions gives the
+// {"branch": value} envelope the spec asks for, the only form goavro reads.
+func (cs codecSet) textual(tb testing.TB, c Case) []byte {
+	tb.Helper()
+	b, err := cs.twmb.EncodeJSON(c.Value, twmb.TaggedUnions())
+	if err != nil {
+		tb.Fatal(err)
+	}
+	return b
+}
+
+// singleObject returns c.Payload behind the single-object header: the
+// 0xC3 0x01 magic plus an 8-byte CRC-64-AVRO schema fingerprint.
+func (cs codecSet) singleObject(tb testing.TB, c Case) []byte {
+	tb.Helper()
+	const headerLen = 10
+	b, err := cs.goavro.SingleFromNative(nil, cs.goavroNative)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	return append(b[:headerLen:headerLen], c.Payload...)
+}
+
 // BenchmarkEncodingDecode covers the three wire encodings bento's
 // internal/impl/avro/processor.go asks goavro for: binary (the baseline
 // every other benchmark in this repo already measures), textual (Avro JSON,
-// goavro.NativeFromTextual) and single-object (the 0xC3 0x01 magic plus an
-// 8-byte CRC-64-AVRO schema fingerprint, goavro.NativeFromSingle).
+// goavro.NativeFromTextual) and single-object (goavro.NativeFromSingle).
+// Within an encoding every library reads the same bytes.
 //
-// Every arm is measured under both "typed" (decode into a generated Go
-// struct) and "dynamic" (decode into map[string]any). goavro has no typed
-// struct mode at all, so its typed arm is a Skip, not an omission: putting
-// goavro's only mode in the same row as hamba/iskorotkov/twmb's typed numbers
-// is exactly the "different work, same table" comparison this repo exists to
-// call out (see README's account of the benchmark that circulates today), so
-// typed and dynamic never share a row here. Where an encoding itself is
-// missing (hamba/iskorotkov have no textual mode), both modes Skip with the
-// same reason.
+// Every arm is measured under both "typed" (decode into a Go struct) and
+// "dynamic" (decode into map[string]any). goavro has no typed struct mode at
+// all, so its typed arm is a Skip, not an omission: putting goavro's only mode
+// in the same row as hamba/iskorotkov/twmb's typed numbers is exactly the
+// "different work, same table" comparison this repo exists to call out (see
+// README's account of the benchmark that circulates today), so typed and
+// dynamic never share a row here. Where an encoding itself is missing
+// (hamba/iskorotkov have no textual mode), both modes Skip with the same reason.
 func BenchmarkEncodingDecode(b *testing.B) {
 	for _, c := range Cases {
 		b.Run(c.Name, func(b *testing.B) {
-			hambaSchema := hamba.MustParse(c.SchemaJSON)
-			iskoSchema := isko.MustParse(c.SchemaJSON)
-			twmbSchema := twmb.MustParse(c.SchemaJSON)
-			goavroCodec, err := goavro.NewCodec(c.SchemaJSON)
-			if err != nil {
-				b.Fatal(err)
-			}
+			cs := newCodecSet(b, c)
 
 			b.Run("binary", func(b *testing.B) {
-				b.Run("typed", func(b *testing.B) {
-					b.Run("hamba", func(b *testing.B) {
-						b.ReportAllocs()
-						b.ResetTimer()
-						for i := 0; i < b.N; i++ {
-							if err := hamba.Unmarshal(hambaSchema, c.Payload, c.NewTyped()); err != nil {
-								b.Fatal(err)
-							}
-						}
-					})
-
-					b.Run("iskorotkov", func(b *testing.B) {
-						b.ReportAllocs()
-						b.ResetTimer()
-						for i := 0; i < b.N; i++ {
-							if err := isko.Unmarshal(iskoSchema, c.Payload, c.NewTyped()); err != nil {
-								b.Fatal(err)
-							}
-						}
-					})
-
-					b.Run("twmb", func(b *testing.B) {
-						b.ReportAllocs()
-						b.ResetTimer()
-						for i := 0; i < b.N; i++ {
-							if _, err := twmbSchema.Decode(c.Payload, c.NewTyped()); err != nil {
-								b.Fatal(err)
-							}
-						}
-					})
-
-					b.Run("goavro", func(b *testing.B) {
-						b.Skipf("goavro has no typed struct mode; see the dynamic arm")
-					})
-				})
-
-				b.Run("dynamic", func(b *testing.B) {
-					b.Run("hamba", func(b *testing.B) {
-						b.ReportAllocs()
-						b.ResetTimer()
-						for i := 0; i < b.N; i++ {
-							var out any
-							if err := hamba.Unmarshal(hambaSchema, c.Payload, &out); err != nil {
-								b.Fatal(err)
-							}
-						}
-					})
-
-					b.Run("iskorotkov", func(b *testing.B) {
-						b.ReportAllocs()
-						b.ResetTimer()
-						for i := 0; i < b.N; i++ {
-							var out any
-							if err := isko.Unmarshal(iskoSchema, c.Payload, &out); err != nil {
-								b.Fatal(err)
-							}
-						}
-					})
-
-					b.Run("twmb", func(b *testing.B) {
-						b.ReportAllocs()
-						b.ResetTimer()
-						for i := 0; i < b.N; i++ {
-							var out any
-							if _, err := twmbSchema.Decode(c.Payload, &out); err != nil {
-								b.Fatal(err)
-							}
-						}
-					})
-
-					b.Run("goavro", func(b *testing.B) {
-						b.ReportAllocs()
-						b.ResetTimer()
-						for i := 0; i < b.N; i++ {
-							if _, _, err := goavroCodec.NativeFromBinary(c.Payload); err != nil {
-								b.Fatal(err)
-							}
-						}
-					})
-				})
+				b.Run("typed", func(b *testing.B) { benchTypedDecode(b, c) })
+				b.Run("dynamic", func(b *testing.B) { benchDynamicDecode(b, c) })
 			})
 
-			// Textual is Avro's JSON encoding. hamba (and its iskorotkov fork)
-			// only ever produce binary — Marshal/Unmarshal has no JSON mode —
-			// so both modes Skip with the same reason for those two.
 			b.Run("textual", func(b *testing.B) {
+				payload := cs.textual(b, c)
+
 				b.Run("typed", func(b *testing.B) {
 					b.Run("hamba", func(b *testing.B) {
-						b.Skipf("hamba/avro v2.31.0 has no Avro JSON (textual) encoding: Marshal/Unmarshal only produce binary")
+						b.Skip(hambaNoTextual)
 					})
 
 					b.Run("iskorotkov", func(b *testing.B) {
-						b.Skipf("iskorotkov/avro is a hamba fork and carries the same gap: no Avro JSON (textual) encoding")
+						b.Skip(iskoNoTextual)
 					})
 
 					b.Run("twmb", func(b *testing.B) {
-						// TaggedUnions matches the Avro JSON spec's {"branch": value}
-						// envelope, which is the only form goavro produces below —
-						// without it "textual encoding" would mean two different wire
-						// formats for a union field.
-						payload, err := twmbSchema.EncodeJSON(c.Value, twmb.TaggedUnions())
-						if err != nil {
-							b.Fatal(err)
-						}
 						b.ReportAllocs()
 						b.ResetTimer()
 						for i := 0; i < b.N; i++ {
-							if err := twmbSchema.DecodeJSON(payload, c.NewTyped(), twmb.TaggedUnions()); err != nil {
+							if err := cs.twmb.DecodeJSON(payload, c.NewTyped(), twmb.TaggedUnions()); err != nil {
 								b.Fatal(err)
 							}
 						}
 					})
 
 					b.Run("goavro", func(b *testing.B) {
-						b.Skipf("goavro has no typed struct mode; see the dynamic arm")
+						b.Skip(noTypedMode)
 					})
 				})
 
 				b.Run("dynamic", func(b *testing.B) {
 					b.Run("hamba", func(b *testing.B) {
-						b.Skipf("hamba/avro v2.31.0 has no Avro JSON (textual) encoding: Marshal/Unmarshal only produce binary")
+						b.Skip(hambaNoTextual)
 					})
 
 					b.Run("iskorotkov", func(b *testing.B) {
-						b.Skipf("iskorotkov/avro is a hamba fork and carries the same gap: no Avro JSON (textual) encoding")
+						b.Skip(iskoNoTextual)
 					})
 
 					b.Run("twmb", func(b *testing.B) {
-						// twmb's plain (untagged) dynamic decode gives back
-						// unwrapped union values, same as hamba/iskorotkov above,
-						// so the fixture used to build payload comes from that
-						// path, not from goavro's wrapped native shape.
-						var native any
-						if _, err := twmbSchema.Decode(c.Payload, &native); err != nil {
-							b.Fatal(err)
-						}
-						payload, err := twmbSchema.EncodeJSON(native, twmb.TaggedUnions())
-						if err != nil {
-							b.Fatal(err)
-						}
 						b.ReportAllocs()
 						b.ResetTimer()
 						for i := 0; i < b.N; i++ {
 							var out any
-							if err := twmbSchema.DecodeJSON(payload, &out, twmb.TaggedUnions()); err != nil {
+							if err := cs.twmb.DecodeJSON(payload, &out, twmb.TaggedUnions()); err != nil {
 								b.Fatal(err)
 							}
 						}
 					})
 
 					b.Run("goavro", func(b *testing.B) {
-						// goavro has no typed struct mode, so the textual fixture
-						// is built from the native value the fixture's own binary
-						// bytes decode to, not from c.Value directly.
-						native, _, err := goavroCodec.NativeFromBinary(c.Payload)
-						if err != nil {
-							b.Fatal(err)
-						}
-						payload, err := goavroCodec.TextualFromNative(nil, native)
-						if err != nil {
-							b.Fatal(err)
-						}
 						b.ReportAllocs()
 						b.ResetTimer()
 						for i := 0; i < b.N; i++ {
-							if _, _, err := goavroCodec.NativeFromTextual(payload); err != nil {
+							if _, _, err := cs.goavro.NativeFromTextual(payload); err != nil {
 								b.Fatal(err)
 							}
 						}
@@ -211,17 +161,12 @@ func BenchmarkEncodingDecode(b *testing.B) {
 				})
 			})
 
-			// Single-object encoding is the 0xC3 0x01 magic plus an 8-byte
-			// CRC-64-AVRO schema fingerprint framing a binary payload — the
-			// format goavro.NativeFromSingle/SingleFromNative implement.
 			b.Run("single-object", func(b *testing.B) {
+				payload := cs.singleObject(b, c)
+
 				b.Run("typed", func(b *testing.B) {
 					b.Run("hamba", func(b *testing.B) {
-						codec, err := hambasoe.NewCodec(hambaSchema)
-						if err != nil {
-							b.Fatal(err)
-						}
-						payload, err := codec.Encode(c.Value)
+						codec, err := hambasoe.NewCodec(cs.hamba)
 						if err != nil {
 							b.Fatal(err)
 						}
@@ -235,11 +180,7 @@ func BenchmarkEncodingDecode(b *testing.B) {
 					})
 
 					b.Run("iskorotkov", func(b *testing.B) {
-						codec, err := iskosoe.NewCodec(iskoSchema)
-						if err != nil {
-							b.Fatal(err)
-						}
-						payload, err := codec.Encode(c.Value)
+						codec, err := iskosoe.NewCodec(cs.isko)
 						if err != nil {
 							b.Fatal(err)
 						}
@@ -253,35 +194,23 @@ func BenchmarkEncodingDecode(b *testing.B) {
 					})
 
 					b.Run("twmb", func(b *testing.B) {
-						payload, err := twmbSchema.AppendSingleObject(nil, c.Value)
-						if err != nil {
-							b.Fatal(err)
-						}
 						b.ReportAllocs()
 						b.ResetTimer()
 						for i := 0; i < b.N; i++ {
-							if _, err := twmbSchema.DecodeSingleObject(payload, c.NewTyped()); err != nil {
+							if _, err := cs.twmb.DecodeSingleObject(payload, c.NewTyped()); err != nil {
 								b.Fatal(err)
 							}
 						}
 					})
 
 					b.Run("goavro", func(b *testing.B) {
-						b.Skipf("goavro has no typed struct mode; see the dynamic arm")
+						b.Skip(noTypedMode)
 					})
 				})
 
 				b.Run("dynamic", func(b *testing.B) {
 					b.Run("hamba", func(b *testing.B) {
-						codec, err := hambasoe.NewCodec(hambaSchema)
-						if err != nil {
-							b.Fatal(err)
-						}
-						var native any
-						if err := hamba.Unmarshal(hambaSchema, c.Payload, &native); err != nil {
-							b.Fatal(err)
-						}
-						payload, err := codec.Encode(native)
+						codec, err := hambasoe.NewCodec(cs.hamba)
 						if err != nil {
 							b.Fatal(err)
 						}
@@ -296,15 +225,7 @@ func BenchmarkEncodingDecode(b *testing.B) {
 					})
 
 					b.Run("iskorotkov", func(b *testing.B) {
-						codec, err := iskosoe.NewCodec(iskoSchema)
-						if err != nil {
-							b.Fatal(err)
-						}
-						var native any
-						if err := isko.Unmarshal(iskoSchema, c.Payload, &native); err != nil {
-							b.Fatal(err)
-						}
-						payload, err := codec.Encode(native)
+						codec, err := iskosoe.NewCodec(cs.isko)
 						if err != nil {
 							b.Fatal(err)
 						}
@@ -319,37 +240,21 @@ func BenchmarkEncodingDecode(b *testing.B) {
 					})
 
 					b.Run("twmb", func(b *testing.B) {
-						var native any
-						if _, err := twmbSchema.Decode(c.Payload, &native); err != nil {
-							b.Fatal(err)
-						}
-						payload, err := twmbSchema.AppendSingleObject(nil, native)
-						if err != nil {
-							b.Fatal(err)
-						}
 						b.ReportAllocs()
 						b.ResetTimer()
 						for i := 0; i < b.N; i++ {
 							var out any
-							if _, err := twmbSchema.DecodeSingleObject(payload, &out); err != nil {
+							if _, err := cs.twmb.DecodeSingleObject(payload, &out); err != nil {
 								b.Fatal(err)
 							}
 						}
 					})
 
 					b.Run("goavro", func(b *testing.B) {
-						native, _, err := goavroCodec.NativeFromBinary(c.Payload)
-						if err != nil {
-							b.Fatal(err)
-						}
-						payload, err := goavroCodec.SingleFromNative(nil, native)
-						if err != nil {
-							b.Fatal(err)
-						}
 						b.ReportAllocs()
 						b.ResetTimer()
 						for i := 0; i < b.N; i++ {
-							if _, _, err := goavroCodec.NativeFromSingle(payload); err != nil {
+							if _, _, err := cs.goavro.NativeFromSingle(payload); err != nil {
 								b.Fatal(err)
 							}
 						}
@@ -360,49 +265,90 @@ func BenchmarkEncodingDecode(b *testing.B) {
 	}
 }
 
+// TestEncodingDecodeValues checks that the textual and single-object arms above
+// read the same record out of the shared bytes as the binary path does.
+func TestEncodingDecodeValues(t *testing.T) {
+	for _, c := range Cases {
+		cs := newCodecSet(t, c)
+		text, single := cs.textual(t, c), cs.singleObject(t, c)
+		hambaSOE, err := hambasoe.NewCodec(cs.hamba)
+		if err != nil {
+			t.Fatal(err)
+		}
+		iskoSOE, err := iskosoe.NewCodec(cs.isko)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		typed := func(decode func(dst any) error) func() (any, error) {
+			return func() (any, error) {
+				dst := c.NewTyped()
+				return dst, decode(dst)
+			}
+		}
+		for _, p := range []struct {
+			name   string
+			want   any
+			decode func() (any, error)
+		}{
+			{"textual/twmb", c.Value, typed(func(dst any) error { return cs.twmb.DecodeJSON(text, dst, twmb.TaggedUnions()) })},
+			{"textual/goavro", cs.goavroNative, func() (any, error) {
+				v, _, err := cs.goavro.NativeFromTextual(text)
+				return v, err
+			}},
+			{"single-object/hamba", c.Value, typed(func(dst any) error { return hambaSOE.Decode(single, dst) })},
+			{"single-object/iskorotkov", c.Value, typed(func(dst any) error { return iskoSOE.Decode(single, dst) })},
+			{"single-object/twmb", c.Value, typed(func(dst any) error {
+				_, err := cs.twmb.DecodeSingleObject(single, dst)
+				return err
+			})},
+			{"single-object/goavro", cs.goavroNative, func() (any, error) {
+				v, _, err := cs.goavro.NativeFromSingle(single)
+				return v, err
+			}},
+		} {
+			t.Run(c.Name+"/"+p.name, func(t *testing.T) {
+				got, err := p.decode()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !reflect.DeepEqual(got, p.want) {
+					t.Errorf("got %+v\nwant %+v", got, p.want)
+				}
+			})
+		}
+	}
+}
+
+// sources is the value each library encodes in one mode.
+type sources struct{ hamba, isko, twmb, goavro any }
+
+// eachSource runs arms once under "typed", encoding the fixture struct, and once
+// under "dynamic", encoding each library's own native value.
+func eachSource(b *testing.B, c Case, cs codecSet, arms func(b *testing.B, src sources, typed bool)) {
+	b.Run("typed", func(b *testing.B) {
+		arms(b, sources{hamba: c.Value, isko: c.Value, twmb: c.Value}, true)
+	})
+	b.Run("dynamic", func(b *testing.B) {
+		arms(b, sources{cs.hambaNative, cs.iskoNative, cs.twmbNative, cs.goavroNative}, false)
+	})
+}
+
 // BenchmarkEncodingEncode is the write side of BenchmarkEncodingDecode: same
 // three encodings, same typed/dynamic split, same Skip convention for arms a
 // library cannot do.
 func BenchmarkEncodingEncode(b *testing.B) {
 	for _, c := range Cases {
 		b.Run(c.Name, func(b *testing.B) {
-			hambaSchema := hamba.MustParse(c.SchemaJSON)
-			iskoSchema := isko.MustParse(c.SchemaJSON)
-			twmbSchema := twmb.MustParse(c.SchemaJSON)
-			goavroCodec, err := goavro.NewCodec(c.SchemaJSON)
-			if err != nil {
-				b.Fatal(err)
-			}
-
-			// Dynamic encode arms need a native source value, the same way the
-			// dynamic decode arms above need a native destination. Each library
-			// decodes the fixture's own binary payload through its own dynamic
-			// path, so the round trip stays self-consistent — none of these
-			// libraries promises to accept another library's native shape.
-			var hambaNative any
-			if err := hamba.Unmarshal(hambaSchema, c.Payload, &hambaNative); err != nil {
-				b.Fatal(err)
-			}
-			var iskoNative any
-			if err := isko.Unmarshal(iskoSchema, c.Payload, &iskoNative); err != nil {
-				b.Fatal(err)
-			}
-			var twmbNative any
-			if _, err := twmbSchema.Decode(c.Payload, &twmbNative); err != nil {
-				b.Fatal(err)
-			}
-			goavroNative, _, err := goavroCodec.NativeFromBinary(c.Payload)
-			if err != nil {
-				b.Fatal(err)
-			}
+			cs := newCodecSet(b, c)
 
 			b.Run("binary", func(b *testing.B) {
-				b.Run("typed", func(b *testing.B) {
+				eachSource(b, c, cs, func(b *testing.B, src sources, typed bool) {
 					b.Run("hamba", func(b *testing.B) {
 						b.ReportAllocs()
 						b.ResetTimer()
 						for i := 0; i < b.N; i++ {
-							if _, err := hamba.Marshal(hambaSchema, c.Value); err != nil {
+							if _, err := hamba.Marshal(cs.hamba, src.hamba); err != nil {
 								b.Fatal(err)
 							}
 						}
@@ -412,7 +358,7 @@ func BenchmarkEncodingEncode(b *testing.B) {
 						b.ReportAllocs()
 						b.ResetTimer()
 						for i := 0; i < b.N; i++ {
-							if _, err := isko.Marshal(iskoSchema, c.Value); err != nil {
+							if _, err := isko.Marshal(cs.isko, src.isko); err != nil {
 								b.Fatal(err)
 							}
 						}
@@ -422,53 +368,20 @@ func BenchmarkEncodingEncode(b *testing.B) {
 						b.ReportAllocs()
 						b.ResetTimer()
 						for i := 0; i < b.N; i++ {
-							if _, err := twmbSchema.Encode(c.Value); err != nil {
+							if _, err := cs.twmb.Encode(src.twmb); err != nil {
 								b.Fatal(err)
 							}
 						}
 					})
 
 					b.Run("goavro", func(b *testing.B) {
-						b.Skipf("goavro has no typed struct mode; see the dynamic arm")
-					})
-				})
-
-				b.Run("dynamic", func(b *testing.B) {
-					b.Run("hamba", func(b *testing.B) {
-						b.ReportAllocs()
-						b.ResetTimer()
-						for i := 0; i < b.N; i++ {
-							if _, err := hamba.Marshal(hambaSchema, hambaNative); err != nil {
-								b.Fatal(err)
-							}
+						if typed {
+							b.Skip(noTypedMode)
 						}
-					})
-
-					b.Run("iskorotkov", func(b *testing.B) {
 						b.ReportAllocs()
 						b.ResetTimer()
 						for i := 0; i < b.N; i++ {
-							if _, err := isko.Marshal(iskoSchema, iskoNative); err != nil {
-								b.Fatal(err)
-							}
-						}
-					})
-
-					b.Run("twmb", func(b *testing.B) {
-						b.ReportAllocs()
-						b.ResetTimer()
-						for i := 0; i < b.N; i++ {
-							if _, err := twmbSchema.Encode(twmbNative); err != nil {
-								b.Fatal(err)
-							}
-						}
-					})
-
-					b.Run("goavro", func(b *testing.B) {
-						b.ReportAllocs()
-						b.ResetTimer()
-						for i := 0; i < b.N; i++ {
-							if _, err := goavroCodec.BinaryFromNative(nil, goavroNative); err != nil {
+							if _, err := cs.goavro.BinaryFromNative(nil, src.goavro); err != nil {
 								b.Fatal(err)
 							}
 						}
@@ -477,54 +390,33 @@ func BenchmarkEncodingEncode(b *testing.B) {
 			})
 
 			b.Run("textual", func(b *testing.B) {
-				b.Run("typed", func(b *testing.B) {
+				eachSource(b, c, cs, func(b *testing.B, src sources, typed bool) {
 					b.Run("hamba", func(b *testing.B) {
-						b.Skipf("hamba/avro v2.31.0 has no Avro JSON (textual) encoding: Marshal/Unmarshal only produce binary")
+						b.Skip(hambaNoTextual)
 					})
 
 					b.Run("iskorotkov", func(b *testing.B) {
-						b.Skipf("iskorotkov/avro is a hamba fork and carries the same gap: no Avro JSON (textual) encoding")
+						b.Skip(iskoNoTextual)
 					})
 
 					b.Run("twmb", func(b *testing.B) {
 						b.ReportAllocs()
 						b.ResetTimer()
 						for i := 0; i < b.N; i++ {
-							if _, err := twmbSchema.EncodeJSON(c.Value, twmb.TaggedUnions()); err != nil {
+							if _, err := cs.twmb.EncodeJSON(src.twmb, twmb.TaggedUnions()); err != nil {
 								b.Fatal(err)
 							}
 						}
 					})
 
 					b.Run("goavro", func(b *testing.B) {
-						b.Skipf("goavro has no typed struct mode; see the dynamic arm")
-					})
-				})
-
-				b.Run("dynamic", func(b *testing.B) {
-					b.Run("hamba", func(b *testing.B) {
-						b.Skipf("hamba/avro v2.31.0 has no Avro JSON (textual) encoding: Marshal/Unmarshal only produce binary")
-					})
-
-					b.Run("iskorotkov", func(b *testing.B) {
-						b.Skipf("iskorotkov/avro is a hamba fork and carries the same gap: no Avro JSON (textual) encoding")
-					})
-
-					b.Run("twmb", func(b *testing.B) {
-						b.ReportAllocs()
-						b.ResetTimer()
-						for i := 0; i < b.N; i++ {
-							if _, err := twmbSchema.EncodeJSON(twmbNative, twmb.TaggedUnions()); err != nil {
-								b.Fatal(err)
-							}
+						if typed {
+							b.Skip(noTypedMode)
 						}
-					})
-
-					b.Run("goavro", func(b *testing.B) {
 						b.ReportAllocs()
 						b.ResetTimer()
 						for i := 0; i < b.N; i++ {
-							if _, err := goavroCodec.TextualFromNative(nil, goavroNative); err != nil {
+							if _, err := cs.goavro.TextualFromNative(nil, src.goavro); err != nil {
 								b.Fatal(err)
 							}
 						}
@@ -532,44 +424,34 @@ func BenchmarkEncodingEncode(b *testing.B) {
 				})
 			})
 
-			// hamba's soe.Codec.Encode appends onto the SOE header slice the
-			// Codec built once in NewCodec, not a caller-supplied buffer: every
-			// call starts from the same append(c.header, data...). Whether that
-			// reallocates depends on the header's leftover capacity from its own
-			// 2-byte-to-10-byte growth, a handful of bytes at most. Every payload
-			// in this corpus is far larger than that, so it reallocates on every
-			// call and the numbers below are not understated by it — confirmed
-			// by probing separately with a bare "int" schema, where the sharing
-			// DOES trigger and the previous call's returned slice is silently
-			// overwritten by the next one. That is a correctness footgun for a
-			// caller of a small schema who retains more than one encoded result
-			// at a time, not just an allocation-count artifact. iskorotkov/avro's
-			// soe package is the same code and shares the same behaviour.
+			// hamba's soe.Codec.Encode can return a buffer the next call overwrites
+			// (TestFeatureParity/single_object_encode_ownership). Every payload here
+			// is too large for that, so each call allocates.
 			b.Run("single-object", func(b *testing.B) {
-				b.Run("typed", func(b *testing.B) {
+				eachSource(b, c, cs, func(b *testing.B, src sources, typed bool) {
 					b.Run("hamba", func(b *testing.B) {
-						codec, err := hambasoe.NewCodec(hambaSchema)
+						codec, err := hambasoe.NewCodec(cs.hamba)
 						if err != nil {
 							b.Fatal(err)
 						}
 						b.ReportAllocs()
 						b.ResetTimer()
 						for i := 0; i < b.N; i++ {
-							if _, err := codec.Encode(c.Value); err != nil {
+							if _, err := codec.Encode(src.hamba); err != nil {
 								b.Fatal(err)
 							}
 						}
 					})
 
 					b.Run("iskorotkov", func(b *testing.B) {
-						codec, err := iskosoe.NewCodec(iskoSchema)
+						codec, err := iskosoe.NewCodec(cs.isko)
 						if err != nil {
 							b.Fatal(err)
 						}
 						b.ReportAllocs()
 						b.ResetTimer()
 						for i := 0; i < b.N; i++ {
-							if _, err := codec.Encode(c.Value); err != nil {
+							if _, err := codec.Encode(src.isko); err != nil {
 								b.Fatal(err)
 							}
 						}
@@ -579,61 +461,20 @@ func BenchmarkEncodingEncode(b *testing.B) {
 						b.ReportAllocs()
 						b.ResetTimer()
 						for i := 0; i < b.N; i++ {
-							if _, err := twmbSchema.AppendSingleObject(nil, c.Value); err != nil {
+							if _, err := cs.twmb.AppendSingleObject(nil, src.twmb); err != nil {
 								b.Fatal(err)
 							}
 						}
 					})
 
 					b.Run("goavro", func(b *testing.B) {
-						b.Skipf("goavro has no typed struct mode; see the dynamic arm")
-					})
-				})
-
-				b.Run("dynamic", func(b *testing.B) {
-					b.Run("hamba", func(b *testing.B) {
-						codec, err := hambasoe.NewCodec(hambaSchema)
-						if err != nil {
-							b.Fatal(err)
+						if typed {
+							b.Skip(noTypedMode)
 						}
 						b.ReportAllocs()
 						b.ResetTimer()
 						for i := 0; i < b.N; i++ {
-							if _, err := codec.Encode(hambaNative); err != nil {
-								b.Fatal(err)
-							}
-						}
-					})
-
-					b.Run("iskorotkov", func(b *testing.B) {
-						codec, err := iskosoe.NewCodec(iskoSchema)
-						if err != nil {
-							b.Fatal(err)
-						}
-						b.ReportAllocs()
-						b.ResetTimer()
-						for i := 0; i < b.N; i++ {
-							if _, err := codec.Encode(iskoNative); err != nil {
-								b.Fatal(err)
-							}
-						}
-					})
-
-					b.Run("twmb", func(b *testing.B) {
-						b.ReportAllocs()
-						b.ResetTimer()
-						for i := 0; i < b.N; i++ {
-							if _, err := twmbSchema.AppendSingleObject(nil, twmbNative); err != nil {
-								b.Fatal(err)
-							}
-						}
-					})
-
-					b.Run("goavro", func(b *testing.B) {
-						b.ReportAllocs()
-						b.ResetTimer()
-						for i := 0; i < b.N; i++ {
-							if _, err := goavroCodec.SingleFromNative(nil, goavroNative); err != nil {
+							if _, err := cs.goavro.SingleFromNative(nil, src.goavro); err != nil {
 								b.Fatal(err)
 							}
 						}

@@ -31,6 +31,7 @@ stage is 78% of the work.
 ### End to end, Confluent-framed binary in, JSON bytes out
 
 `BenchmarkSRDecode`:
+
 | Schema | twmb | goavro-plain | goavro-stdjson | hamba | iskorotkov |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | flat | **891.1n** | 1.220µ | 1.223µ | 1.829µ | 1.806µ |
@@ -49,6 +50,7 @@ them is the thing a pipeline pays.
 ### Encoding, JSON bytes in, framed binary out
 
 `BenchmarkSREncode`:
+
 | Schema | twmb-bare | twmb-wrapped | goavro-plain | goavro-stdjson |
 | --- | ---: | ---: | ---: | ---: |
 | flat | 1.485µ | 1.342µ | **1.207µ** | 1.223µ |
@@ -70,10 +72,9 @@ at ±0-1%. Union-heavy records are exactly where that mode gets chosen.
 
 ### What the coercion walker costs
 
-`BenchmarkSREncodeCoerced`:
-hamba and iskorotkov cannot encode a `json.Unmarshal` value at all, so those
-arms are absent above. With the coercion walker from
-[CAPABILITIES.md](CAPABILITIES.md) in front of them:
+hamba and iskorotkov cannot encode a `json.Unmarshal` value for any of these
+schemas, so those arms are absent above. With the coercion walker from
+[CAPABILITIES.md](CAPABILITIES.md) in front of them (`BenchmarkSREncodeCoerced`):
 
 | Schema | hamba | iskorotkov | twmb-bare (no walker) |
 | --- | ---: | ---: | ---: |
@@ -142,6 +143,7 @@ runs, so this is the library moving, not the harness.
 ## Dynamic decode — the mode a schema-driven pipeline runs in
 
 `BenchmarkDecodeDynamic`:
+
 `sec/op`:
 
 | Schema | goavro | twmb | hamba | iskorotkov |
@@ -175,6 +177,7 @@ reputation comes from the typed path below.
 ## Typed decode
 
 `BenchmarkDecodeTyped`:
+
 | Schema | hamba | iskorotkov | twmb |
 | --- | ---: | ---: | ---: |
 | flat | 123.9n | 112.8n | **112.0n** |
@@ -227,6 +230,7 @@ apparent cost.
 ## Schema compilation
 
 `BenchmarkParse`:
+
 | Schema | goavro | twmb | hamba |
 | --- | ---: | ---: | ---: |
 | flat | **12.23µ** | 14.01µ | 34.29µ |
@@ -350,6 +354,7 @@ the header schema once per op, went from 1729 to 1924 allocations against hamba'
 ### Typed decode, recollected
 
 `BenchmarkDecodeTyped`:
+
 | Schema | hamba | iskorotkov | twmb |
 | --- | ---: | ---: | ---: |
 | flat | 115.8n | **108.2n** | 123.6n |

@@ -22,7 +22,7 @@ type Case struct {
 	Name       string
 	SchemaJSON string
 	Value      any    // typed Go value matching the schema
-	Payload    []byte // canonical binary encoding of Value
+	Payload    []byte // one valid binary encoding of Value; map order varies per process
 }
 
 func flatValue() *Flat {

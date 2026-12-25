@@ -98,8 +98,8 @@ These are the method; changing one silently changes what the numbers mean.
   families add `twmb-alias` (`AliasInput()`, zero-copy strings) as a
   labelled variant, like `DecodeTypedReused`, never as the default arm.
 - **twmb's `Resolve(writer, reader)` reverses hamba's
-  `Resolve(reader, writer)`.** A port between them compiles and resolves
-  backwards.
+  `Resolve(reader, writer)`.** A port between them compiles, then
+  resolves backwards or, if the pair is incompatible that way round, errors.
 - **OCF blocks hold the same number of records in every library**
   (`ocfBlockRecords`). The defaults differ, and each block costs a compressor
   run, so the default settings compare block sizes, not codecs.
@@ -119,13 +119,15 @@ a value constructor and an entry in the `Cases` init loop in `fixtures.go`,
 and a case in `NewTyped()`. `TestDecodeTypedValues` then checks every struct
 codec against the hamba-encoded bytes.
 
-New library: add it to `libs`, `decodeDynamic` and `probeDynamic`, then an arm
-in every family, skipping with a stated reason wherever it cannot do the work.
+New library: add it to `libs`, `probeDynamic`, `structCodecs` if it fills structs,
+the `encoders` maps and evolution subtests in `parity_test.go`, `codecSet`, and the
+OCF writers and readers, then an arm in every family, skipping with a stated reason wherever it cannot do the work.
 
 ## Writing the prose files
 
 Never write a number that was not read from `part*.txt` or fresh benchmark
-output in the same session; recompute ratios from those values. Tables in
-`RESULTS.md` cite the family and file they came from. Bento call-site
+output in the same session; recompute ratios from those values. A table in
+`RESULTS.md` names its benchmark family; the table under "Layout" maps each family
+to its raw file. Bento call-site
 references (`serde_avro.go:203` etc.) are to `warpstreamlabs/bento` and
 should be re-checked against the current tree before being repeated.

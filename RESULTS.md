@@ -30,6 +30,7 @@ stage is 78% of the work.
 
 ### End to end, Confluent-framed binary in, JSON bytes out
 
+`BenchmarkSRDecode`:
 | Schema | twmb | goavro-plain | goavro-stdjson | hamba | iskorotkov |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | flat | **891.1n** | 1.220µ | 1.223µ | 1.829µ | 1.806µ |
@@ -47,6 +48,7 @@ them is the thing a pipeline pays.
 
 ### Encoding, JSON bytes in, framed binary out
 
+`BenchmarkSREncode`:
 | Schema | twmb-bare | twmb-wrapped | goavro-plain | goavro-stdjson |
 | --- | ---: | ---: | ---: | ---: |
 | flat | 1.485µ | 1.342µ | **1.207µ** | 1.223µ |
@@ -68,6 +70,7 @@ at ±0-1%. Union-heavy records are exactly where that mode gets chosen.
 
 ### What the coercion walker costs
 
+`BenchmarkSREncodeCoerced`:
 hamba and iskorotkov cannot encode a `json.Unmarshal` value at all, so those
 arms are absent above. With the coercion walker from
 [CAPABILITIES.md](CAPABILITIES.md) in front of them:
@@ -138,6 +141,7 @@ runs, so this is the library moving, not the harness.
 
 ## Dynamic decode — the mode a schema-driven pipeline runs in
 
+`BenchmarkDecodeDynamic`:
 `sec/op`:
 
 | Schema | goavro | twmb | hamba | iskorotkov |
@@ -163,13 +167,14 @@ Confluent schema-registry traffic takes — twmb is 1.34× faster on **a quarter
 the allocations**.
 
 goavro's cost there is structural. It wraps every non-null union branch in a
-single-key map, so each such field costs an extra allocation.
+single-key map, so each such field costs two extra allocations.
 
 hamba and iskorotkov are the slowest dynamic decoders in every case. Their
 reputation comes from the typed path below.
 
 ## Typed decode
 
+`BenchmarkDecodeTyped`:
 | Schema | hamba | iskorotkov | twmb |
 | --- | ---: | ---: | ---: |
 | flat | 123.9n | 112.8n | **112.0n** |
@@ -187,7 +192,8 @@ worth more than the vulnerability patch it was made for.
 
 ## Typed versus dynamic is the bigger axis
 
-Same library, same payload, `wide`:
+Same library, same payload, `wide`, `BenchmarkDecodeDynamic` against
+`BenchmarkDecodeTyped`:
 
 | | hamba | twmb |
 | --- | ---: | ---: |
@@ -220,6 +226,7 @@ apparent cost.
 
 ## Schema compilation
 
+`BenchmarkParse`:
 | Schema | goavro | twmb | hamba |
 | --- | ---: | ---: | ---: |
 | flat | **12.23µ** | 14.01µ | 34.29µ |
@@ -246,8 +253,11 @@ committed data, most in six families — mean interval width `Parse` ±10.5%,
 `SREncode` ±8.7%, `DecodeStage` ±6.7%, `OCFWrite` ±6.2%, `SREncodeCoerced` ±5.9%
 and `SRDecode` ±3.8%, against ±2.4%, ±0.2%, ±0.1%, ±0.3%, ±0.0% and ±0.8% in the
 committed runs — so the `ns/op` claims here lean on the
-tight rows and on isolated reruns; `allocs/op` and `B/op` are exact either
-way.
+tight rows and on isolated reruns, whose raw output was not kept; `allocs/op`
+and `B/op` are steady either way, apart from arms that hit a pool, such as twmb's
+snappy writer. The same call also differs between files: goavro's dynamic `wide`
+decode is 3.625µ in `part1.txt` and 5.354µ in `part4.txt`. Compare `ns/op` only
+within one file.
 
 Three things moved, and only one of them is an Avro library.
 
@@ -303,9 +313,9 @@ survives untouched: twmb leads `SRDecode` on every schema, by 1.37× (`flat`),
 mode, and by 1.48× to 2.91× over hamba. That gap widened on every schema except
 `nested` (2.09× to 2.06×).
 
-For Bento this outranks any Avro number in this section: `schema_registry_encode`
-takes JSON in through `encoding/json`, so a Go 1.27 build changes that path's
-cost before any codec swap does.
+Bento's `schema_registry_encode` mostly avoids this: it parses JSON with goavro's
+`NativeFromTextual`, which does not use `encoding/json` except for unions in
+std-JSON mode. The cost arrives with a codec that needs `json.Unmarshal` first.
 
 ### Go 1.27.1 and `klauspost/compress`: OCF compression
 
@@ -324,8 +334,8 @@ under Go 1.26.5 and 1.27.1 with identical pins gives 8.2 MB against 10.8 MB
 per op and +18% ns, so that is Go. hamba and iskorotkov pay it ten times per
 container, twmb three times and goavro once, because their default block sizes
 differ. The klauspost bump is visible elsewhere: twmb's snappy `B/op` on
-`wide` fell from 1018 KiB to 592 KiB (−42%), and the same isolated rerun shows
-no Go 1.26/1.27 difference for it.
+`wide` fell from 1018 KiB to 592 KiB (−42%), while its uncompressed arm did not
+move. klauspost 1.19.2 pools the hash table that large blocks need.
 
 ### `mapstructure` 2.5.0: hamba parses with a third more allocations
 
@@ -339,6 +349,7 @@ the header schema once per op, went from 1729 to 1924 allocations against hamba'
 
 ### Typed decode, recollected
 
+`BenchmarkDecodeTyped`:
 | Schema | hamba | iskorotkov | twmb |
 | --- | ---: | ---: | ---: |
 | flat | 115.8n | **108.2n** | 123.6n |

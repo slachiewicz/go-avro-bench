@@ -68,8 +68,9 @@ buffer as an argument, so ownership is the caller's by construction.
 ## Encoding from generic JSON
 
 Bento's `schema_registry_encode` is JSON in, binary out
-(`serde_avro.go:151-156`). `json.Unmarshal` yields `float64` for every number, and bytes arrive as a
-plain string — goavro's textual output escapes them rather than base64-encoding
+(`serde_avro.go:151-156`), and goavro parses that JSON itself. A codec without a
+textual decoder has to go through `json.Unmarshal`, which yields `float64` for
+every number and a plain string for bytes — goavro's textual output escapes them rather than base64-encoding
 them, so a producer that did use base64 would need a different rule again.
 
 | | accepts JSON-decoded `any` |
@@ -109,7 +110,8 @@ there is no two-schema API.
 Two traps here. goavro cannot read data written under a different schema at all,
 so added fields, dropped fields and int-to-long promotion are the caller's
 problem. And twmb deliberately reverses hamba's argument order, so a port
-between them compiles and silently resolves backwards.
+between them compiles, and resolves backwards without an error whenever the two
+schemas are compatible in both directions.
 
 ## Value representation, dynamic decode
 
@@ -148,8 +150,9 @@ are written against that shape.
 | goavro | yes | yes | yes |
 
 Complete parity, as with binary and single-object encoding; the only skips are
-goavro's typed arms. goavro and hamba name codecs with the same strings; twmb needs an explicit `ocf.DeflateCodec(...)` or
-`ocf.SnappyCodec()` since it defaults to null. Every reader resolves compression
+goavro's typed arms. goavro and hamba name codecs with the same strings;
+twmb needs an explicit `ocf.DeflateCodec(...)` or `ocf.SnappyCodec()` since it
+defaults to null. Every reader resolves compression
 from the file header, so no reader-side option is needed anywhere.
 
 This matters because OCF is the only Avro path upstream `redpanda-data/benthos`

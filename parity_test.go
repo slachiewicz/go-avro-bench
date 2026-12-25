@@ -280,7 +280,12 @@ func testDefaultMissingField(t *testing.T) {
 		},
 	}
 	for _, lib := range libs {
-		payload, err := encoders[lib]()
+		encode, ok := encoders[lib]
+		if !ok {
+			t.Errorf("%s: no encoder in this test", lib)
+			continue
+		}
+		payload, err := encode()
 		if err != nil {
 			t.Errorf("%s: encode from map missing default field: %v", lib, err)
 			continue
